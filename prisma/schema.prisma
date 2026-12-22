@@ -1,0 +1,640 @@
+// Global Opportunity Hub - Production MySQL 8 Schema (Prisma ORM)
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["fullTextSearch", "fullTextIndex"]
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  USER
+  COMPANY
+  ADMIN
+  SUPER_ADMIN
+}
+
+enum OpportunityType {
+  INTERNATIONAL_JOB
+  REMOTE_JOB
+  INTERNATIONAL_INTERNSHIP
+  FULLY_FUNDED_SCHOLARSHIP
+  UNDERGRADUATE_SCHOLARSHIP
+  MASTERS_SCHOLARSHIP
+  PHD_SCHOLARSHIP
+  EXCHANGE_PROGRAM
+  FREE_CERTIFICATION
+  FREE_COURSE
+  FELLOWSHIP
+  TRAINING_PROGRAM
+}
+
+enum FundingType {
+  FULLY_FUNDED
+  PARTIALLY_FUNDED
+  PAID_SALARY
+  PAID_STIPEND
+  FREE_ACCESS
+  SELF_FUNDED
+}
+
+enum WorkMode {
+  ON_SITE
+  REMOTE
+  HYBRID
+}
+
+enum OpportunityStatus {
+  DRAFT
+  PENDING_APPROVAL
+  PUBLISHED
+  SCHEDULED
+  EXPIRED
+  ARCHIVED
+}
+
+enum ApplicationStatus {
+  SUBMITTED
+  UNDER_REVIEW
+  SHORTLISTED
+  INTERVIEW
+  ACCEPTED
+  REJECTED
+}
+
+model User {
+  id                  String               @id @default(cuid())
+  email               String               @unique
+  passwordHash        String
+  fullName            String
+  role                Role                 @default(USER)
+  country             String
+  emailVerified       Boolean              @default(false)
+  emailVerifiedAt     DateTime?
+  phoneE164           String?              @db.VarChar(20)
+  verifiedPhoneE164   String?              @unique @db.VarChar(20)
+  phoneVerified       Boolean              @default(false)
+  phoneVerifiedAt     DateTime?
+  isLegacyAccount     Boolean              @default(false)
+  onboardingStatus    String               @default("EMAIL_VERIFICATION_PENDING") @db.VarChar(40)
+  isSuspended         Boolean              @default(false)
+  createdAt           DateTime             @default(now())
+  updatedAt           DateTime             @updatedAt
+  deletedAt           DateTime?
+
+  profile             UserProfile?
+  educations          Education[]
+  experiences         Experience[]
+  userSkills          UserSkill[]
+  languages           Language[]
+  certifications      Certification[]
+  preferences         UserPreference?
+  cvVersions          CvVersion[]
+  companyMemberships  CompanyMember[]
+  applications        Application[]
+  savedOpportunities  SavedOpportunity[]
+  recentlyViewed      RecentlyViewed[]
+  recommendations     Recommendation[]
+  notifications       Notification[]
+  adminRole           AdminRole?
+  auditLogs           AuditLog[]
+  emailVerifications  EmailVerification[]
+  phoneVerifications  PhoneVerification[]
+  passwordResets      PasswordReset[]
+  reportsSubmitted    Report[]
+
+  @@index([role, isSuspended])
+  @@index([role, isLegacyAccount, onboardingStatus])
+  @@index([country])
+  @@map("users")
+}
+
+model UserProfile {
+  id                  String   @id @default(cuid())
+  userId              String   @unique
+  headline            String?
+  photoUrl            String?
+  phone               String?
+  city                String?
+  nationality         String?
+  summary             String?  @db.Text
+  gpa                 Float?
+  highestDegree       String?
+  fieldOfStudy        String?
+  yearsOfExperience   Int?
+  portfolioUrl        String?
+  linkedinUrl         String?
+  githubUrl           String?
+  projectsJson        String?  @db.Text
+  awardsJson          String?  @db.Text
+  publicationsJson    String?  @db.Text
+  visibility          String   @default("COMPANIES_ONLY")
+  cvFileUrl           String?
+  updatedAt           DateTime @updatedAt
+
+  user                User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_profiles")
+}
+
+model CvVersion {
+  id          String   @id @default(cuid())
+  userId      String
+  title       String
+  targetTrack String
+  summary     String   @db.Text
+  skillsCsv   String
+  isDefault   Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("cv_versions")
+}
+
+model Education {
+  id             String   @id @default(cuid())
+  userId         String
+  institution    String
+  degree         String
+  major          String
+  fieldOfStudy   String
+  graduationYear Int
+  gpa            String?
+  achievements   String?  @db.Text
+  createdAt      DateTime @default(now())
+
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("education")
+}
+
+model Experience {
+  id           String   @id @default(cuid())
+  userId       String
+  company      String
+  jobTitle     String
+  startDate    String
+  endDate      String?
+  description  String   @db.Text
+  achievements String?  @db.Text
+  createdAt    DateTime @default(now())
+
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("experiences")
+}
+
+model Skill {
+  id                String             @id @default(cuid())
+  name              String             @unique
+  category          String             @default("TECHNICAL")
+  userSkills        UserSkill[]
+  opportunitySkills OpportunitySkill[]
+
+  @@map("skills")
+}
+
+model UserSkill {
+  id          String @id @default(cuid())
+  userId      String
+  skillId     String
+  proficiency String @default("ADVANCED")
+
+  user        User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  skill       Skill  @relation(fields: [skillId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, skillId])
+  @@map("user_skills")
+}
+
+model Language {
+  id          String @id @default(cuid())
+  userId      String
+  name        String
+  proficiency String
+
+  user        User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("languages")
+}
+
+model Certification {
+  id             String  @id @default(cuid())
+  userId         String
+  name           String
+  issuer         String
+  issueYear      Int
+  credentialUrl  String?
+
+  user           User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("certifications")
+}
+
+model UserPreference {
+  id                   String   @id @default(cuid())
+  userId               String   @unique
+  preferredCountries   String   @default("")
+  preferredTypes       String   @default("")
+  careerInterests      String   @default("")
+  fundingRequirement   String   @default("ANY")
+  remoteOnly           Boolean  @default(false)
+  emailAlerts          Boolean  @default(true)
+  deadlineReminders    Boolean  @default(true)
+  statusNotifications  Boolean  @default(true)
+  updatedAt            DateTime @updatedAt
+
+  user                 User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_preferences")
+}
+
+model Company {
+  id               String          @id @default(cuid())
+  name             String
+  slug             String          @unique
+  officialEmail    String          @unique
+  website          String
+  logoUrl          String?
+  country          String
+  city             String?
+  industry         String
+  description      String          @db.Text
+  isVerified       Boolean         @default(false)
+  approvalStatus   String          @default("PENDING")
+  isSuspended      Boolean         @default(false)
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
+
+  members          CompanyMember[]
+  opportunities    Opportunity[]
+
+  @@index([approvalStatus, isVerified])
+  @@index([country])
+  @@map("companies")
+}
+
+model CompanyMember {
+  id        String   @id @default(cuid())
+  companyId String
+  userId    String
+  memberRole String  @default("OWNER")
+  createdAt DateTime @default(now())
+
+  company   Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, userId])
+  @@map("company_members")
+}
+
+model OpportunityCategory {
+  id            String        @id @default(cuid())
+  slug          String        @unique
+  name          String
+  description   String        @db.Text
+  opportunities Opportunity[]
+
+  @@map("opportunity_categories")
+}
+
+model Opportunity {
+  id                     String              @id @default(cuid())
+  slug                   String              @unique
+  title                  String
+  organizationName       String
+  organizationLogo       String?
+  organizationVerified   Boolean             @default(false)
+  companyId              String?
+  categoryId             String
+  type                   OpportunityType
+  country                String
+  city                   String
+  workMode               WorkMode            @default(ON_SITE)
+  fundingType            FundingType
+  compensationText       String
+  salaryMin              Int?
+  salaryMax              Int?
+  currency               String              @default("USD")
+  duration               String
+  deadline               DateTime
+  publishedAt            DateTime?
+  status                 OpportunityStatus   @default(PUBLISHED)
+  isFeatured             Boolean             @default(false)
+  applicationMethod      String              @default("EXTERNAL")
+  externalUrl            String?
+  requiredDegree         String              @default("ANY")
+  minimumGpa             Float?
+  eligibleNationalities  String              @default("ALL")
+  minExperienceYears     Int                 @default(0)
+  fieldOfStudy           String              @default("ALL")
+  summary                String              @db.Text
+  description            String              @db.LongText
+  responsibilities       String              @db.Text
+  eligibilityText        String              @db.Text
+  benefitsText           String              @db.Text
+  requiredDocuments      String              @db.Text
+  applicationInstructions String             @db.Text
+  viewsCount             Int                 @default(0)
+  createdAt              DateTime            @default(now())
+  updatedAt              DateTime            @updatedAt
+  deletedAt              DateTime?
+
+  company                Company?            @relation(fields: [companyId], references: [id])
+  category               OpportunityCategory @relation(fields: [categoryId], references: [id])
+  tags                   OpportunityTag[]
+  skills                 OpportunitySkill[]
+  applications           Application[]
+  savedBy                SavedOpportunity[]
+  recentlyViewed         RecentlyViewed[]
+  recommendations        Recommendation[]
+  externalClicks         ExternalClick[]
+  reports                Report[]
+
+  @@index([type, status, deadline])
+  @@index([country, status])
+  @@index([fundingType, workMode])
+  @@fulltext([title, organizationName, summary, description])
+  @@map("opportunities")
+}
+
+model OpportunityTag {
+  id            String      @id @default(cuid())
+  opportunityId String
+  tag           String
+
+  opportunity   Opportunity @relation(fields: [opportunityId], references: [id], onDelete: Cascade)
+
+  @@index([tag])
+  @@map("opportunity_tags")
+}
+
+model OpportunitySkill {
+  id            String      @id @default(cuid())
+  opportunityId String
+  skillId       String
+  isMandatory   Boolean     @default(false)
+
+  opportunity   Opportunity @relation(fields: [opportunityId], references: [id], onDelete: Cascade)
+  skill         Skill       @relation(fields: [skillId], references: [id], onDelete: Cascade)
+
+  @@unique([opportunityId, skillId])
+  @@map("opportunity_skills")
+}
+
+model Application {
+  id              String                @id @default(cuid())
+  opportunityId   String
+  userId          String
+  coverLetter     String                @db.Text
+  cvVersionId     String?
+  status          ApplicationStatus     @default(SUBMITTED)
+  companyNotes    String?               @db.Text
+  createdAt       DateTime              @default(now())
+  updatedAt       DateTime              @updatedAt
+
+  opportunity     Opportunity           @relation(fields: [opportunityId], references: [id], onDelete: Cascade)
+  user            User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  documents       ApplicationDocument[]
+
+  @@unique([opportunityId, userId])
+  @@index([status])
+  @@map("applications")
+}
+
+model ApplicationDocument {
+  id            String      @id @default(cuid())
+  applicationId String
+  fileName      String
+  fileType      String
+  fileSize      Int
+  storageKey    String
+  uploadedAt    DateTime    @default(now())
+
+  application   Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  @@index([applicationId])
+  @@map("application_documents")
+}
+
+model SavedOpportunity {
+  id            String      @id @default(cuid())
+  userId        String
+  opportunityId String
+  createdAt     DateTime    @default(now())
+
+  user          User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  opportunity   Opportunity @relation(fields: [opportunityId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, opportunityId])
+  @@map("saved_opportunities")
+}
+
+model RecentlyViewed {
+  id            String      @id @default(cuid())
+  userId        String
+  opportunityId String
+  viewedAt      DateTime    @default(now())
+
+  user          User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  opportunity   Opportunity @relation(fields: [opportunityId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, opportunityId])
+  @@map("recently_viewed")
+}
+
+model Recommendation {
+  id             String      @id @default(cuid())
+  userId         String
+  opportunityId  String
+  score          Int
+  reasonsJson    String      @db.Text
+  computedAt     DateTime    @default(now())
+
+  user           User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  opportunity    Opportunity @relation(fields: [opportunityId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, opportunityId])
+  @@map("recommendations")
+}
+
+model Notification {
+  id        String   @id @default(cuid())
+  userId    String
+  type      String
+  title     String
+  message   String   @db.Text
+  actionUrl String?
+  isRead    Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isRead])
+  @@map("notifications")
+}
+
+model ExternalClick {
+  id            String      @id @default(cuid())
+  opportunityId String
+  userId        String?
+  referrerPath  String?
+  clickedAt     DateTime    @default(now())
+
+  opportunity   Opportunity @relation(fields: [opportunityId], references: [id], onDelete: Cascade)
+
+  @@index([opportunityId, clickedAt])
+  @@map("external_clicks")
+}
+
+model NewsletterSubscriber {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  country      String?
+  interests    String?
+  isActive     Boolean  @default(true)
+  subscribedAt DateTime @default(now())
+
+  @@map("newsletter_subscribers")
+}
+
+model BlogCategory {
+  id    String     @id @default(cuid())
+  slug  String     @unique
+  name  String
+  posts BlogPost[]
+
+  @@map("blog_categories")
+}
+
+model BlogPost {
+  id          String       @id @default(cuid())
+  slug        String       @unique
+  title       String
+  excerpt     String       @db.Text
+  content     String       @db.LongText
+  coverImage  String?
+  authorName  String
+  authorRole  String
+  readingTime Int          @default(6)
+  categoryId  String
+  isGuide     Boolean      @default(true)
+  publishedAt DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  category    BlogCategory @relation(fields: [categoryId], references: [id])
+
+  @@index([isGuide, publishedAt])
+  @@map("blog_posts")
+}
+
+model AdminRole {
+  id          String @id @default(cuid())
+  userId      String @unique
+  permissions String @db.Text
+
+  user        User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("admin_roles")
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorId    String
+  action     String
+  targetType String
+  targetId   String
+  metadata   String?  @db.Text
+  createdAt  DateTime @default(now())
+
+  actor      User     @relation(fields: [actorId], references: [id])
+
+  @@index([actorId, createdAt])
+  @@map("audit_logs")
+}
+
+model EmailVerification {
+  id             String    @id @default(cuid())
+  userId         String
+  token          String    @unique
+  sentEmail      String?   @db.VarChar(255)
+  deliveryStatus String    @default("PENDING") @db.VarChar(20)
+  lastError      String?   @db.Text
+  invalidatedAt  DateTime?
+  createdAt      DateTime?
+  expiresAt      DateTime
+  usedAt         DateTime?
+
+  user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@map("email_verifications")
+}
+
+model PhoneVerification {
+  id                String    @id @default(cuid())
+  userId            String
+  phoneE164         String    @db.VarChar(20)
+  channel           String    @db.VarChar(20)
+  otpHash           String    @db.VarChar(128)
+  attempts          Int       @default(0)
+  maxAttempts       Int       @default(5)
+  expiresAt         DateTime
+  verifiedAt        DateTime?
+  invalidatedAt     DateTime?
+  deliveryStatus    String    @default("PENDING") @db.VarChar(20)
+  providerMessageId String?   @db.VarChar(128)
+  lastError         String?   @db.Text
+  createdAt         DateTime  @default(now())
+
+  user              User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([phoneE164, createdAt])
+  @@map("phone_verifications")
+}
+
+model SchemaMeta {
+  metaKey   String   @id @map("meta_key") @db.VarChar(100)
+  metaValue String   @map("meta_value") @db.Text
+  appliedAt DateTime @map("applied_at")
+
+  @@map("schema_meta")
+}
+
+model PasswordReset {
+  id        String   @id @default(cuid())
+  userId    String
+  token     String   @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("password_resets")
+}
+
+model Report {
+  id            String      @id @default(cuid())
+  opportunityId String
+  reporterId    String?
+  reason        String
+  details       String      @db.Text
+  status        String      @default("OPEN")
+  createdAt     DateTime    @default(now())
+
+  opportunity   Opportunity @relation(fields: [opportunityId], references: [id], onDelete: Cascade)
+  reporter      User?       @relation(fields: [reporterId], references: [id])
+
+  @@index([status])
+  @@map("reports")
+}

@@ -15,9 +15,9 @@ import {
   ShieldCheck,
   Sparkles
 } from 'lucide-react';
-import { useAuth } from '../context/AuthContext.tsx';
+import { isWorkerPhoneVerificationPending, useAuth } from '../context/AuthContext.tsx';
 import { useToast } from '../context/ToastContext.tsx';
-import { apiFetch, syncDocumentMeta } from '../lib/api.ts';
+import { ApiError, apiFetch, syncDocumentMeta } from '../lib/api.ts';
 import type { PaidProjectRecord } from '../shared/types.ts';
 import { SearchAutocomplete } from '../components/SearchAutocomplete.tsx';
 
@@ -390,6 +390,11 @@ export function PaidProjectDetailPage() {
       showToast('Only freelancer accounts can submit project proposals.', 'error');
       return;
     }
+    if (isWorkerPhoneVerificationPending(user)) {
+      showToast('Verify your phone number before sending project proposals.', 'info');
+      navigate('/verify-phone');
+      return;
+    }
     setSubmitting(true);
     try {
       await apiFetch(`/paid-projects/${project?.id}/proposals`, {
@@ -405,6 +410,11 @@ export function PaidProjectDetailPage() {
       queryClient.invalidateQueries({ queryKey: ['paid-project', slug] });
       queryClient.invalidateQueries({ queryKey: ['paid-projects'] });
     } catch (submitError) {
+      if (submitError instanceof ApiError && submitError.code === 'PHONE_VERIFICATION_REQUIRED') {
+        showToast('Verify your phone number before sending project proposals.', 'info');
+        navigate('/verify-phone');
+        return;
+      }
       showToast((submitError as Error).message, 'error');
     } finally {
       setSubmitting(false);

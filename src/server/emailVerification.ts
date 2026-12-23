@@ -19,6 +19,7 @@ export const EMAIL_VERIFICATION_TTL_MS = 30 * 60 * 1000;
 export const RESEND_COOLDOWN_MS = 60 * 1000;
 export const RESEND_WINDOW_MS = 60 * 60 * 1000;
 export const RESEND_MAX_PER_HOUR = 5;
+export const CHANGE_EMAIL_MAX_TOTAL_PER_HOUR = RESEND_MAX_PER_HOUR * 2;
 
 const TOKEN_RANDOM_BYTES = 32;
 
@@ -44,6 +45,8 @@ export type VerifyTokenResult =
   | {
       ok: true;
       userId: string;
+      email: string;
+      emailVerifiedAt: string;
       onboardingStatus: 'PHONE_VERIFICATION_PENDING';
     }
   | {
@@ -92,22 +95,25 @@ export type ChangePendingEmailResult =
       deliveryStatus: 'SENT';
       email: string;
       expiresAt: string;
+      cooldownSeconds: number;
       message: string;
     }
   | {
       ok: false;
-      status: 400 | 401 | 403 | 409 | 502 | 503;
+      status: 400 | 401 | 403 | 409 | 429 | 502 | 503;
       code:
         | 'NOT_ELIGIBLE'
         | 'INVALID_PASSWORD'
         | 'SAME_EMAIL'
         | 'EMAIL_TAKEN'
+        | 'HOURLY_LIMIT_REACHED'
         | 'DELIVERY_FAILED';
       emailUpdated: boolean;
       emailSent: false;
       deliveryStatus?: 'FAILED';
       email?: string;
       retryable?: boolean;
+      retryAfterSeconds?: number;
       error: string;
     };
 
@@ -557,6 +563,8 @@ export function verifyEmailToken(
       return {
         ok: true,
         userId,
+        email: currentEmail,
+        emailVerifiedAt: nowIso,
         onboardingStatus: 'PHONE_VERIFICATION_PENDING'
       };
     });
@@ -820,6 +828,36 @@ export async function changePendingWorkerEmail(
             };
           }
 
+          const oneHourAgoIso = new Date(nowMs - RESEND_WINDOW_MS).toISOString();
+          const recentChangeRows = queryAll<{ created_at: string }>(
+            db,
+            `SELECT created_at
+             FROM email_verifications
+             WHERE user_id = ?
+               AND created_at IS NOT NULL
+               AND created_at >= ?
+             ORDER BY created_at DESC`,
+            [params.userId, oneHourAgoIso]
+          );
+          if (recentChangeRows.length >= CHANGE_EMAIL_MAX_TOTAL_PER_HOUR) {
+            const oldestMs = Date.parse(recentChangeRows[recentChangeRows.length - 1].created_at);
+            const retryAfterSeconds = Number.isFinite(oldestMs)
+              ? Math.max(1, Math.ceil((oldestMs + RESEND_WINDOW_MS - nowMs) / 1000))
+              : 3600;
+            return {
+              ok: false,
+              result: {
+                ok: false,
+                status: 429,
+                code: 'HOURLY_LIMIT_REACHED',
+                emailUpdated: false,
+                emailSent: false,
+                retryAfterSeconds,
+                error: 'Too many verification emails requested. Please try again later.'
+              }
+            };
+          }
+
           const duplicate = queryOne<{ id: string }>(
             db,
             `SELECT id FROM users WHERE LOWER(email) = LOWER(?) AND id != ?`,
@@ -937,6 +975,7 @@ export async function changePendingWorkerEmail(
         deliveryStatus: 'SENT',
         email: normalizedNewEmail,
         expiresAt,
+        cooldownSeconds: Math.round(RESEND_COOLDOWN_MS / 1000),
         message: 'Email address updated. Please check your inbox to verify it.'
       };
     }

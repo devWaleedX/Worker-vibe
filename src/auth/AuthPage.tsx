@@ -13,8 +13,11 @@ import { useToast } from '../context/ToastContext.tsx';
 import { ApiError, apiFetch, syncDocumentMeta } from '../lib/api.ts';
 import type { AuthUser } from '../shared/types.ts';
 import { workerAccountCreationSchema } from '../shared/validation.ts';
+import { findPhoneCountryCodeByName } from '../shared/phone.ts';
 import authImage from '../assets/images/hero_modern_tech_office_1794298134147.jpg';
 import { CountryCombobox } from '../components/CountryCombobox.tsx';
+import { PhoneNumberInput } from '../components/PhoneNumberInput.tsx';
+import { DevDeleteAllTestAccountsButton } from '../components/DevDeleteAllTestAccountsButton.tsx';
 
 export function AuthPage() {
   const [searchParams] = useSearchParams();
@@ -34,6 +37,9 @@ export function AuthPage() {
   const [applicantFullName, setApplicantFullName] = useState('');
   const [applicantEmail, setApplicantEmail] = useState('');
   const [applicantCountry, setApplicantCountry] = useState('');
+  const [applicantPhoneCountry, setApplicantPhoneCountry] = useState('');
+  const [applicantPhone, setApplicantPhone] = useState('');
+  const [applicantPhoneCountryTouched, setApplicantPhoneCountryTouched] = useState(false);
   const [applicantPassword, setApplicantPassword] = useState('');
   const [applicantConfirmPassword, setApplicantConfirmPassword] = useState('');
   const [applicantErrors, setApplicantErrors] = useState<Record<string, string>>({});
@@ -110,6 +116,8 @@ export function AuthPage() {
       fullName: applicantFullName,
       email: applicantEmail,
       country: applicantCountry,
+      phoneCountry: applicantPhoneCountry || undefined,
+      phone: applicantPhone,
       password: applicantPassword,
       confirmPassword: applicantConfirmPassword,
       accountType: 'USER'
@@ -143,6 +151,8 @@ export function AuthPage() {
           fullName: parsed.data.fullName,
           email: parsed.data.email,
           country: parsed.data.country,
+          phone: parsed.data.phone,
+          phoneCountry: parsed.data.phoneCountry,
           password: parsed.data.password,
           confirmPassword: parsed.data.confirmPassword,
           accountType: 'USER'
@@ -494,7 +504,15 @@ export function AuthPage() {
                   </label>
                   <CountryCombobox
                     value={applicantCountry}
-                    onChange={setApplicantCountry}
+                    onChange={(selectedCountry) => {
+                      setApplicantCountry(selectedCountry);
+                      if (!applicantPhoneCountryTouched) {
+                        const matchedCode = findPhoneCountryCodeByName(selectedCountry);
+                        if (matchedCode) {
+                          setApplicantPhoneCountry(matchedCode);
+                        }
+                      }
+                    }}
                     ariaLabel="Country of Residence"
                   />
                   {applicantErrors.country && (
@@ -503,6 +521,35 @@ export function AuthPage() {
                     </p>
                   )}
                 </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="applicant-phone"
+                  className="block text-xs font-semibold text-[#111827] mb-1.5"
+                >
+                  Mobile Phone Number
+                </label>
+                <PhoneNumberInput
+                  id="applicant-phone"
+                  countryCode={applicantPhoneCountry}
+                  phoneNumber={applicantPhone}
+                  onCountryCodeChange={(code) => {
+                    setApplicantPhoneCountryTouched(true);
+                    setApplicantPhoneCountry(code);
+                  }}
+                  onPhoneNumberChange={setApplicantPhone}
+                  hasError={Boolean(applicantErrors.phone || applicantErrors.phoneCountry)}
+                  disabled={submitting}
+                />
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Saved in international E.164 format. You will verify this number in a later step.
+                </p>
+                {(applicantErrors.phone || applicantErrors.phoneCountry) && (
+                  <p role="alert" className="mt-1 text-[11px] font-medium text-red-700">
+                    {applicantErrors.phone || applicantErrors.phoneCountry}
+                  </p>
+                )}
               </div>
 
               <div>
@@ -577,6 +624,15 @@ export function AuthPage() {
                 {submitting ? 'Creating Account...' : 'Create Free Applicant Account'}
               </button>
             </form>
+
+            {import.meta.env.DEV && (
+              <div className="mt-5 border-t border-dashed border-amber-200 pt-4 space-y-2">
+                <p className="text-[11px] font-medium text-amber-800">
+                  Local development testing utility (hidden in production)
+                </p>
+                <DevDeleteAllTestAccountsButton />
+              </div>
+            )}
           </div>
         )}
 

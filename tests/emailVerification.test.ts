@@ -472,6 +472,7 @@ async function runEmailVerificationTests() {
     assert.equal(changeOk.status, 200);
     assert.equal(changeOk.json.emailUpdated, true);
     assert.equal(changeOk.json.emailSent, true);
+    assert.equal(changeOk.json.cooldownSeconds, 60);
     assert.equal(changeOk.json.email, 'newpending@example.test');
     const rotatedCookiePair = getCookiePair(changeOk.setCookies, evMod.PENDING_SESSION_COOKIE_NAME);
     assert.ok(rotatedCookiePair, 'Restricted cookie must rotate with updated email');
@@ -514,6 +515,43 @@ async function runEmailVerificationTests() {
     // Old token from newpending@example.test must also be invalidated
     const prevNewVerify = await postJson('/api/auth/verify-email', { token: newChangeToken });
     assert.equal(prevNewVerify.status, 400);
+
+    // Hourly cap on change-pending-email (10 total email_verifications rows/hour)
+    const changeCapCookie = await mintPendingCookie('usr_change_1', 'newpending2@example.test');
+    const existingChangeRows = dbMod.queryAll<{ id: string }>(
+      db,
+      `SELECT id FROM email_verifications WHERE user_id = ? AND created_at >= ?`,
+      ['usr_change_1', new Date(Date.now() - 60 * 60 * 1000).toISOString()]
+    );
+    const neededToHitCap = Math.max(0, 10 - existingChangeRows.length);
+    for (let i = 0; i < neededToHitCap; i++) {
+      insertTokenRow({
+        id: `ev_change_cap_${i}`,
+        userId: 'usr_change_1',
+        sentEmail: 'newpending2@example.test',
+        rawToken: crypto.randomBytes(32).toString('base64url'),
+        createdAt: new Date(Date.now() - (i + 2) * 60 * 1000).toISOString(),
+        expiresAt: new Date(Date.now() + 20 * 60 * 1000).toISOString(),
+        invalidatedAt: new Date().toISOString()
+      });
+    }
+    const changeCapBlocked = await postJson(
+      '/api/auth/change-pending-email',
+      { currentPassword: 'StrongPass123!', newEmail: 'shouldblock@example.test' },
+      { Cookie: changeCapCookie.cookiePair }
+    );
+    assert.equal(changeCapBlocked.status, 429);
+    assert.equal(changeCapBlocked.json.code, 'HOURLY_LIMIT_REACHED');
+    assert.equal(changeCapBlocked.json.emailUpdated, false);
+    assert.equal(changeCapBlocked.json.emailSent, false);
+    assert.ok(Number(changeCapBlocked.json.retryAfterSeconds) >= 1);
+    assert.ok(Number(changeCapBlocked.headers.get('Retry-After')) >= 1);
+    const userAfterCap = dbMod.queryOne<{ email: string }>(
+      db,
+      `SELECT email FROM users WHERE id = ?`,
+      ['usr_change_1']
+    );
+    assert.equal(userAfterCap?.email, 'newpending2@example.test');
 
     // -------------------------------------------------------------------------
     // Test 2, 3, 1, 19: Expired token, valid token, already-used token, restricted cookie cleared
@@ -633,7 +671,7 @@ async function runEmailVerificationTests() {
     );
     assert.equal(activeConcTokens.length, 1, 'At most one active verification token may exist');
 
-    console.log('ALL EMAIL VERIFICATION TESTS PASSED: 23 scenarios verified on isolated DB.');
+    console.log('ALL EMAIL VERIFICATION TESTS PASSED: 25 scenarios verified on isolated DB.');
   } finally {
     if (server) {
       await new Promise<void>((resolve) => server!.close(() => resolve()));

@@ -18,6 +18,7 @@ import { queryCache } from './cache.ts';
 import { evaluateOpportunityMatch } from './recommendationEngine.ts';
 import type { EmailProviderAdapter, EmailServiceOptions } from './emailService.ts';
 import {
+  PENDING_SESSION_COOKIE_NAME,
   changePendingWorkerEmail,
   clearPendingVerificationCookie,
   issueAndSendVerificationEmail,
@@ -27,7 +28,32 @@ import {
   type PendingVerificationUser
 } from './emailVerification.ts';
 import {
-  applicantRegisterSchema,
+  changePendingPhoneAndSendOtp,
+  getPhoneVerificationStatus,
+  sendPhoneOtp,
+  verifyPhoneOtp,
+  type PhoneVerificationDeps
+} from './phoneVerification.ts';
+import {
+  PENDING_PHONE_SESSION_COOKIE_NAME,
+  clearPendingPhoneVerificationCookie,
+  resolvePendingPhoneVerificationUser,
+  revokePendingPhoneJti,
+  revokePendingPhoneSessionFromRequest,
+  setPendingPhoneVerificationCookie
+} from './pendingPhoneSession.ts';
+import {
+  DEV_RESET_CONFIRMATION_PHRASE,
+  DEV_RESET_CSRF_HEADER,
+  DEV_RESET_CSRF_HEADER_VALUE,
+  DEV_RESET_KEY_HEADER,
+  deleteAllConfirmedTestAccounts,
+  inspectDevTestAccounts,
+  isDevBulkResetEnabled,
+  verifyDevResetSecret,
+  type DevResetCaller
+} from './devTestReset.ts';
+import {
   companyRegisterSchema,
   loginSchema,
   opportunityInputSchema,
@@ -36,10 +62,15 @@ import {
   newsletterSchema,
   paidProjectInputSchema,
   projectProposalSchema,
+  workerAccountCreationSchema,
   verifyEmailSchema,
   resendVerificationSchema,
-  changePendingEmailSchema
+  changePendingEmailSchema,
+  sendPhoneOtpSchema,
+  verifyPhoneOtpSchema,
+  changePendingPhoneSchema
 } from '../shared/validation.ts';
+import { normalizePhoneToE164 } from '../shared/phone.ts';
 import type {
   AuthUser,
   FullApplicantProfile,
@@ -170,9 +201,18 @@ interface PendingVerificationRequest extends Request {
   pendingUser?: PendingVerificationUser;
 }
 
+interface PhoneVerificationActorRequest extends Request {
+  phoneActor?: {
+    userId: string;
+    viaRestrictedSession: boolean;
+    pendingPhoneJti?: string;
+  };
+}
+
 export interface ApiRouterOptions {
   emailOptions?: EmailServiceOptions;
   emailProvider?: EmailProviderAdapter;
+  phoneVerificationDeps?: PhoneVerificationDeps;
 }
 
 // Lightweight rate limiter for auth endpoints
@@ -195,6 +235,57 @@ function rateLimit(maxReqs: number, windowMs: number) {
     bucket.count += 1;
     next();
   };
+}
+
+function scopedRateLimit(scope: string, maxReqs: number, windowMs: number) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const ip = req.ip || req.socket.remoteAddress || 'local';
+    const key = `${scope}:${ip}`;
+    const now = Date.now();
+    const bucket = rateLimitBuckets.get(key);
+    if (!bucket || now > bucket.resetAt) {
+      rateLimitBuckets.set(key, { count: 1, resetAt: now + windowMs });
+      next();
+      return;
+    }
+    if (bucket.count >= maxReqs) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSeconds));
+      res.status(429).json({
+        code: 'IP_RATE_LIMIT_REACHED',
+        retryAfterSeconds,
+        error: 'Too many requests from this network. Please wait and try again.'
+      });
+      return;
+    }
+    bucket.count += 1;
+    next();
+  };
+}
+
+function requireSameOriginWhenPresent(req: Request, res: Response, next: NextFunction) {
+  const originHeader = req.headers.origin;
+  if (!originHeader) {
+    next();
+    return;
+  }
+  const forwardedHost = req.get('x-forwarded-host')?.split(',')[0]?.trim();
+  const hostHeader = (forwardedHost || req.get('host') || '').trim().toLowerCase();
+  if (!hostHeader) {
+    res.status(403).json({ error: 'Cross-origin request rejected.' });
+    return;
+  }
+  try {
+    const originHost = new URL(originHeader).host.toLowerCase();
+    if (originHost !== hostHeader) {
+      res.status(403).json({ error: 'Cross-origin request rejected.' });
+      return;
+    }
+  } catch {
+    res.status(403).json({ error: 'Cross-origin request rejected.' });
+    return;
+  }
+  next();
 }
 
 function setSessionCookie(res: Response, userId: string, role: UserRole): string {
@@ -289,6 +380,36 @@ function requireAuth(roles?: UserRole[]) {
   };
 }
 
+function isPhoneVerificationRequired(user: AuthUser): boolean {
+  return (
+    user.role === 'USER' &&
+    !user.isLegacyAccount &&
+    Boolean(user.emailVerified) &&
+    !user.phoneVerified
+  );
+}
+
+function sendPhoneVerificationRequired(res: Response, message?: string): void {
+  res.status(403).json({
+    code: 'PHONE_VERIFICATION_REQUIRED',
+    verificationRequired: true,
+    onboardingStatus: 'PHONE_VERIFICATION_PENDING',
+    error: message || 'Verify your phone number before accessing your dashboard.'
+  });
+}
+
+function requirePhoneVerifiedIfNewWorker(
+  req: AuthedRequest,
+  res: Response,
+  next: NextFunction
+): void {
+  if (req.user && isPhoneVerificationRequired(req.user)) {
+    sendPhoneVerificationRequired(res);
+    return;
+  }
+  next();
+}
+
 function slugify(text: string): string {
   return text
     .toLowerCase()
@@ -323,12 +444,49 @@ function requirePendingVerification() {
   };
 }
 
+/**
+ * Allows either a normal authenticated Worker session (including legacy Workers)
+ * or the short-lived restricted phone-verification handoff session issued right
+ * after email verification. Rejects Company, Admin, Super Admin, and unverified sessions.
+ */
+function requirePhoneVerificationActor() {
+  return async (req: PhoneVerificationActorRequest, res: Response, next: NextFunction) => {
+    const user = await resolveAuthUser(req);
+    if (user) {
+      if (user.role !== 'USER') {
+        res.status(403).json({ error: 'Insufficient role permissions for this resource.' });
+        return;
+      }
+      req.phoneActor = {
+        userId: user.id,
+        viaRestrictedSession: false
+      };
+      next();
+      return;
+    }
+
+    const pendingPhoneUser = await resolvePendingPhoneVerificationUser(req, JWT_SECRET);
+    if (pendingPhoneUser) {
+      req.phoneActor = {
+        userId: pendingPhoneUser.id,
+        viaRestrictedSession: true,
+        pendingPhoneJti: pendingPhoneUser.jti
+      };
+      next();
+      return;
+    }
+
+    res.status(401).json({ error: 'Authentication required.' });
+  };
+}
+
 export function createApiRouter(options: ApiRouterOptions = {}): express.Router {
   const router = express.Router();
   const verificationEmailDeps = {
     emailOptions: options.emailOptions,
     emailProvider: options.emailProvider
   };
+  const phoneVerificationDeps = options.phoneVerificationDeps ?? {};
 
   // ============================================================================
   // 1. AUTHENTICATION & SESSION MANAGEMENT
@@ -339,16 +497,24 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
   });
 
   router.post('/auth/register/applicant', rateLimit(15, 60_000), async (req, res) => {
-    const parsed = applicantRegisterSchema.safeParse(req.body);
+    const parsed = workerAccountCreationSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid input' });
       return;
     }
 
-    const { fullName, email, password, country } = parsed.data;
+    const { fullName, email, password, country, phone, phoneCountry } = parsed.data;
     const normalizedEmail = email.trim().toLowerCase();
     const normalizedName = fullName.trim();
     const residenceCountry = country.trim();
+
+    // Defensive server-side E.164 normalization before persistence.
+    const phoneCheck = normalizePhoneToE164(phone, phoneCountry);
+    if (!phoneCheck.ok) {
+      res.status(400).json({ error: phoneCheck.error });
+      return;
+    }
+    const normalizedPhoneE164 = phoneCheck.e164;
 
     const db = await getDb();
     const existing = queryOne<{ id: string }>(
@@ -358,6 +524,18 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
     );
     if (existing) {
       res.status(409).json({ error: 'An account with this email already exists.' });
+      return;
+    }
+
+    const existingVerifiedPhone = queryOne<{ id: string }>(
+      db,
+      `SELECT id FROM users WHERE verified_phone_e164 = ?`,
+      [normalizedPhoneE164]
+    );
+    if (existingVerifiedPhone) {
+      res.status(409).json({
+        error: 'This phone number cannot be used for a new account. Please use a different number or sign in.'
+      });
       return;
     }
 
@@ -376,14 +554,33 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
           throw new Error('UNIQUE_EMAIL_CONFLICT');
         }
 
+        const duplicateVerifiedPhoneInTx = queryOne<{ id: string }>(
+          db,
+          `SELECT id FROM users WHERE verified_phone_e164 = ?`,
+          [normalizedPhoneE164]
+        );
+        if (duplicateVerifiedPhoneInTx) {
+          throw new Error('UNIQUE_VERIFIED_PHONE_CONFLICT');
+        }
+
         runStmt(
           db,
           `INSERT INTO users (
              id, email, password_hash, full_name, role, country,
-             email_verified, email_verified_at, phone_verified, phone_verified_at,
+             email_verified, email_verified_at,
+             phone_e164, verified_phone_e164, phone_verified, phone_verified_at,
              is_legacy_account, onboarding_status, is_suspended, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, 'USER', ?, 0, NULL, 0, NULL, 0, 'EMAIL_VERIFICATION_PENDING', 0, ?, ?)`,
-          [userId, normalizedEmail, passwordHash, normalizedName, residenceCountry, now, now]
+           ) VALUES (?, ?, ?, ?, 'USER', ?, 0, NULL, ?, NULL, 0, NULL, 0, 'EMAIL_VERIFICATION_PENDING', 0, ?, ?)`,
+          [
+            userId,
+            normalizedEmail,
+            passwordHash,
+            normalizedName,
+            residenceCountry,
+            normalizedPhoneE164,
+            now,
+            now
+          ]
         );
         // Never copy country of residence into nationality or fabricate profile defaults.
         runStmt(
@@ -408,6 +605,12 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (msg === 'UNIQUE_VERIFIED_PHONE_CONFLICT') {
+        res.status(409).json({
+          error: 'This phone number cannot be used for a new account. Please use a different number or sign in.'
+        });
+        return;
+      }
       if (msg === 'UNIQUE_EMAIL_CONFLICT' || /UNIQUE constraint failed/i.test(msg)) {
         res.status(409).json({ error: 'An account with this email already exists.' });
         return;
@@ -418,8 +621,10 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
 
     queryCache.invalidatePrefix('stats:');
 
-    // Clear any stale normal session cookie and issue only the restricted pending session cookie.
+    // Clear any stale normal or phone-handoff session cookie and issue only the restricted pending email cookie.
+    revokePendingPhoneSessionFromRequest(req, JWT_SECRET);
     res.clearCookie(COOKIE_NAME, { path: '/' });
+    clearPendingPhoneVerificationCookie(res);
     setPendingVerificationCookie(res, JWT_SECRET, userId, normalizedEmail);
 
     // Token issuance commits first; Resend network call runs outside any DB transaction.
@@ -529,6 +734,13 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
     });
 
     queryCache.invalidatePrefix('stats:');
+    if (req.cookies?.[PENDING_SESSION_COOKIE_NAME]) {
+      clearPendingVerificationCookie(res);
+    }
+    if (req.cookies?.[PENDING_PHONE_SESSION_COOKIE_NAME]) {
+      revokePendingPhoneSessionFromRequest(req, JWT_SECRET);
+      clearPendingPhoneVerificationCookie(res);
+    }
     const token = setSessionCookie(res, userId, 'COMPANY');
     res.status(201).json({
       token,
@@ -581,7 +793,9 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
       : undefined;
 
     if (role === 'USER' && !isLegacyAccount && !emailVerified) {
+      revokePendingPhoneSessionFromRequest(req, JWT_SECRET);
       res.clearCookie(COOKIE_NAME, { path: '/' });
+      clearPendingPhoneVerificationCookie(res);
       setPendingVerificationCookie(res, JWT_SECRET, String(row.id), String(row.email));
       res.status(403).json({
         code: 'EMAIL_VERIFICATION_REQUIRED',
@@ -593,7 +807,9 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
       return;
     }
 
+    revokePendingPhoneSessionFromRequest(req, JWT_SECRET);
     clearPendingVerificationCookie(res);
+    clearPendingPhoneVerificationCookie(res);
     const token = setSessionCookie(res, String(row.id), role);
 
     let companyId: string | null = null;
@@ -630,47 +846,66 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
     });
   });
 
-  router.post('/auth/logout', (_req, res) => {
+  router.post('/auth/logout', (req, res) => {
+    revokePendingPhoneSessionFromRequest(req, JWT_SECRET);
     res.clearCookie(COOKIE_NAME, { path: '/' });
     clearPendingVerificationCookie(res);
+    clearPendingPhoneVerificationCookie(res);
     res.json({ success: true });
   });
 
   // ============================================================================
   // 1B. EMAIL VERIFICATION WORKFLOW (Phase 2, Step 3)
   // ============================================================================
-  router.post('/auth/verify-email', rateLimit(20, 60_000), async (req, res) => {
-    const parsed = verifyEmailSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({
-        code: 'INVALID_TOKEN',
-        error: 'This verification link is invalid or has expired.'
-      });
-      return;
-    }
-
-    try {
-      const db = await getDb();
-      const result = verifyEmailToken(db, parsed.data.token);
-      if (!result.ok) {
-        res.status(result.status).json({
-          code: result.code,
-          error: result.error
+  router.post(
+    '/auth/verify-email',
+    requireSameOriginWhenPresent,
+    rateLimit(20, 60_000),
+    async (req, res) => {
+      const parsed = verifyEmailSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          code: 'INVALID_TOKEN',
+          error: 'This verification link is invalid or has expired.'
         });
         return;
       }
 
-      clearPendingVerificationCookie(res);
-      res.status(200).json({
-        success: true,
-        verified: true,
-        onboardingStatus: result.onboardingStatus,
-        message: 'Email address verified successfully.'
-      });
-    } catch {
-      res.status(500).json({ error: 'Unable to verify email address right now.' });
+      try {
+        const db = await getDb();
+        const result = verifyEmailToken(db, parsed.data.token);
+        if (!result.ok) {
+          res.status(result.status).json({
+            code: result.code,
+            error: result.error
+          });
+          return;
+        }
+
+        // Prevent duplicate or stale sessions: revoke any old handoff cookie, clear pending email
+        // and any stale normal session cookie, then issue only the restricted phone-verification cookie.
+        revokePendingPhoneSessionFromRequest(req, JWT_SECRET);
+        clearPendingVerificationCookie(res);
+        res.clearCookie(COOKIE_NAME, { path: '/' });
+        setPendingPhoneVerificationCookie(res, JWT_SECRET, {
+          userId: result.userId,
+          email: result.email,
+          emailVerifiedAt: result.emailVerifiedAt
+        });
+
+        res.status(200).json({
+          success: true,
+          verified: true,
+          onboardingStatus: result.onboardingStatus,
+          phoneVerificationSessionIssued: true,
+          redirectTo: '/verify-phone',
+          message: 'Email address verified successfully. Please verify your phone number to continue.'
+        });
+      } catch {
+        res.status(500).json({ error: 'Unable to verify email address right now.' });
+      }
     }
-  });
+  );
 
   router.post(
     '/auth/resend-verification',
@@ -758,6 +993,9 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
         }
 
         if (!result.ok) {
+          if (result.retryAfterSeconds !== undefined) {
+            res.setHeader('Retry-After', String(result.retryAfterSeconds));
+          }
           res.status(result.status).json({
             success: false,
             code: result.code,
@@ -766,6 +1004,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
             deliveryStatus: result.deliveryStatus,
             email: result.email,
             retryable: result.retryable,
+            retryAfterSeconds: result.retryAfterSeconds,
             error: result.error
           });
           return;
@@ -778,6 +1017,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
           deliveryStatus: result.deliveryStatus,
           email: result.email,
           expiresAt: result.expiresAt,
+          cooldownSeconds: result.cooldownSeconds,
           message: result.message
         });
       } catch {
@@ -785,6 +1025,384 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
       }
     }
   );
+
+  // ============================================================================
+  // 1C. PHONE VERIFICATION WORKFLOW (Phase 3, Step 3)
+  // SMS-only OTP via TextBee REST API. Strictly Worker-only.
+  // ============================================================================
+  router.get(
+    '/auth/phone/status',
+    scopedRateLimit('phone-status-min', 30, 60_000),
+    requirePhoneVerificationActor(),
+    async (req: PhoneVerificationActorRequest, res) => {
+      try {
+        const db = await getDb();
+        const result = getPhoneVerificationStatus(db, req.phoneActor!.userId, phoneVerificationDeps);
+        if (!result.ok) {
+          res.status(result.status).json({
+            code: result.code,
+            error: result.error
+          });
+          return;
+        }
+        res.status(200).json(result.data);
+      } catch {
+        res.status(500).json({ error: 'Unable to load phone verification status right now.' });
+      }
+    }
+  );
+
+  router.post(
+    '/auth/phone/send-otp',
+    requireSameOriginWhenPresent,
+    scopedRateLimit('phone-send-auth-guard', 30, 60_000),
+    requirePhoneVerificationActor(),
+    scopedRateLimit('phone-send-min', 5, 60_000),
+    scopedRateLimit('phone-send-hour', 10, 60 * 60_000),
+    async (req: PhoneVerificationActorRequest, res) => {
+      const parsed = sendPhoneOtpSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          code: 'INVALID_PHONE',
+          error: parsed.error.issues[0]?.message || 'Enter a valid phone number.'
+        });
+        return;
+      }
+
+      try {
+        const db = await getDb();
+        const result = await sendPhoneOtp(
+          db,
+          {
+            userId: req.phoneActor!.userId,
+            phone: parsed.data.phone,
+            phoneCountry: parsed.data.phoneCountry
+          },
+          phoneVerificationDeps
+        );
+
+        if (!result.ok) {
+          if (result.retryAfterSeconds !== undefined) {
+            res.setHeader('Retry-After', String(result.retryAfterSeconds));
+          }
+          res.status(result.status).json({
+            success: false,
+            code: result.code,
+            smsSent: false,
+            deliveryStatus: result.deliveryStatus,
+            retryable: result.retryable,
+            retryAfterSeconds: result.retryAfterSeconds,
+            error: result.error
+          });
+          return;
+        }
+
+        res.status(200).json({
+          success: true,
+          smsSent: true,
+          deliveryStatus: result.deliveryStatus,
+          channel: result.channel,
+          maskedPhone: result.maskedPhone,
+          expiresAt: result.expiresAt,
+          cooldownSeconds: result.cooldownSeconds,
+          remainingAttempts: result.remainingAttempts,
+          message: result.message
+        });
+      } catch {
+        res.status(500).json({ error: 'Unable to send verification code right now.' });
+      }
+    }
+  );
+
+  router.post(
+    '/auth/phone/verify-otp',
+    requireSameOriginWhenPresent,
+    scopedRateLimit('phone-verify-auth-guard', 30, 60_000),
+    requirePhoneVerificationActor(),
+    scopedRateLimit('phone-verify-min', 10, 60_000),
+    async (req: PhoneVerificationActorRequest, res) => {
+      const parsed = verifyPhoneOtpSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          code: 'INVALID_OTP',
+          error: parsed.error.issues[0]?.message || 'Enter the 6-digit verification code.'
+        });
+        return;
+      }
+
+      try {
+        const db = await getDb();
+        const actor = req.phoneActor!;
+        const result = verifyPhoneOtp(
+          db,
+          {
+            userId: actor.userId,
+            code: parsed.data.code
+          },
+          phoneVerificationDeps
+        );
+
+        if (!result.ok) {
+          if (
+            actor.viaRestrictedSession &&
+            (result.code === 'ALREADY_VERIFIED' || result.code === 'NOT_ELIGIBLE')
+          ) {
+            if (actor.pendingPhoneJti) {
+              revokePendingPhoneJti(actor.pendingPhoneJti);
+            }
+            clearPendingPhoneVerificationCookie(res);
+          }
+          res.status(result.status).json({
+            success: false,
+            verified: false,
+            code: result.code,
+            remainingAttempts: result.remainingAttempts,
+            error: result.error
+          });
+          return;
+        }
+
+        // Complete the restricted handoff safely without upgrading an email-link session
+        // into a full password-authenticated session cookie.
+        if (actor.viaRestrictedSession) {
+          if (actor.pendingPhoneJti) {
+            revokePendingPhoneJti(actor.pendingPhoneJti);
+          }
+          clearPendingPhoneVerificationCookie(res);
+          res.status(200).json({
+            success: true,
+            verified: true,
+            phoneVerifiedAt: result.phoneVerifiedAt,
+            maskedPhone: result.maskedPhone,
+            onboardingStatus: result.onboardingStatus,
+            sessionTransition: 'LOGIN_REQUIRED',
+            message: 'Phone number verified successfully. Please sign in to continue onboarding.'
+          });
+          return;
+        }
+
+        clearPendingPhoneVerificationCookie(res);
+        res.status(200).json({
+          success: true,
+          verified: true,
+          phoneVerifiedAt: result.phoneVerifiedAt,
+          maskedPhone: result.maskedPhone,
+          onboardingStatus: result.onboardingStatus,
+          sessionTransition: 'AUTHENTICATED',
+          message: result.message
+        });
+      } catch {
+        res.status(500).json({ error: 'Unable to verify phone number right now.' });
+      }
+    }
+  );
+
+  router.post(
+    '/auth/phone/change-pending-phone',
+    requireSameOriginWhenPresent,
+    scopedRateLimit('phone-change-auth-guard', 30, 60_000),
+    requirePhoneVerificationActor(),
+    scopedRateLimit('phone-change-min', 5, 60_000),
+    scopedRateLimit('phone-change-hour', 10, 60 * 60_000),
+    async (req: PhoneVerificationActorRequest, res) => {
+      const parsed = changePendingPhoneSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          code: 'INVALID_INPUT',
+          error: parsed.error.issues[0]?.message || 'Invalid phone change request.'
+        });
+        return;
+      }
+
+      try {
+        const db = await getDb();
+        const result = await changePendingPhoneAndSendOtp(
+          db,
+          {
+            userId: req.phoneActor!.userId,
+            currentPassword: parsed.data.currentPassword,
+            phone: parsed.data.phone,
+            phoneCountry: parsed.data.phoneCountry
+          },
+          phoneVerificationDeps
+        );
+
+        if (!result.ok) {
+          if (result.code !== 'INVALID_PASSWORD' && result.retryAfterSeconds !== undefined) {
+            res.setHeader('Retry-After', String(result.retryAfterSeconds));
+          }
+          res.status(result.status).json({
+            success: false,
+            code: result.code,
+            smsSent: false,
+            deliveryStatus: result.code === 'INVALID_PASSWORD' ? undefined : result.deliveryStatus,
+            retryable: result.code === 'INVALID_PASSWORD' ? undefined : result.retryable,
+            retryAfterSeconds:
+              result.code === 'INVALID_PASSWORD' ? undefined : result.retryAfterSeconds,
+            error: result.error
+          });
+          return;
+        }
+
+        res.status(200).json({
+          success: true,
+          smsSent: true,
+          deliveryStatus: result.deliveryStatus,
+          channel: result.channel,
+          maskedPhone: result.maskedPhone,
+          expiresAt: result.expiresAt,
+          cooldownSeconds: result.cooldownSeconds,
+          remainingAttempts: result.remainingAttempts,
+          message: result.message
+        });
+      } catch {
+        res.status(500).json({ error: 'Unable to update phone number right now.' });
+      }
+    }
+  );
+
+  // ============================================================================
+  // TEMPORARY DEVELOPMENT-ONLY BULK TEST ACCOUNT RESET UTILITY
+  // Unregistered in production and whenever NODE_ENV is undefined.
+  // ============================================================================
+  if (isDevBulkResetEnabled()) {
+    const devDeleteAllSchema = z.object({
+      accountIds: z
+        .array(
+          z
+            .string()
+            .regex(
+              /^usr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+              'Invalid test account ID format.'
+            )
+        )
+        .min(1, 'At least one eligible test account must be selected.')
+        .max(50, 'Too many accounts selected in a single reset.'),
+      confirmation: z.literal(DEV_RESET_CONFIRMATION_PHRASE)
+    });
+
+    const resolveCurrentSessionId = async (req: Request): Promise<string | null> => {
+      const authed = await resolveAuthUser(req);
+      if (authed) return authed.id;
+      const pending = await resolvePendingVerificationUser(req, JWT_SECRET);
+      if (pending) return pending.id;
+      return null;
+    };
+
+    const verifyDevResetCsrf = (req: Request): boolean => {
+      const headerVal = String(req.headers[DEV_RESET_CSRF_HEADER] || '');
+      if (headerVal !== DEV_RESET_CSRF_HEADER_VALUE) {
+        return false;
+      }
+      const origin = req.headers.origin;
+      if (typeof origin === 'string' && origin.trim().length > 0) {
+        try {
+          const originHost = new URL(origin).host.toLowerCase();
+          const forwardedRaw = req.headers['x-forwarded-host'];
+          const forwardedHost =
+            typeof forwardedRaw === 'string'
+              ? forwardedRaw.split(',')[0].trim().toLowerCase()
+              : '';
+          const requestHost = String(req.headers.host || '').trim().toLowerCase();
+          const allowedHosts = [forwardedHost, requestHost].filter(Boolean);
+          if (allowedHosts.length === 0 || !allowedHosts.includes(originHost)) {
+            return false;
+          }
+        } catch {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const authorizeDevOwner = (
+      req: Request,
+      res: Response
+    ): boolean => {
+      if (!isDevBulkResetEnabled()) {
+        res.status(404).json({ error: 'Not found.' });
+        return false;
+      }
+      if (!verifyDevResetCsrf(req)) {
+        res.status(403).json({ error: 'Invalid request origin or missing safety header.' });
+        return false;
+      }
+      const providedKey =
+        typeof req.headers[DEV_RESET_KEY_HEADER] === 'string'
+          ? req.headers[DEV_RESET_KEY_HEADER]
+          : undefined;
+      const keyCheck = verifyDevResetSecret(providedKey);
+      if (!keyCheck.ok) {
+        res.status(keyCheck.status).json({ error: keyCheck.error });
+        return false;
+      }
+      return true;
+    };
+
+    router.post('/dev/test-accounts/preview', rateLimit(20, 60_000), async (req, res) => {
+      if (!authorizeDevOwner(req, res)) return;
+      try {
+        const currentSessionId = await resolveCurrentSessionId(req);
+        const ownerCaller: DevResetCaller = {
+          id: currentSessionId || 'dev_owner',
+          email: 'dev-owner@local',
+          role: 'ADMIN',
+          authType: 'dev_reset_secret'
+        };
+        const db = await getDb();
+        res.status(200).json(inspectDevTestAccounts(db, ownerCaller));
+      } catch {
+        res.status(500).json({ error: 'Unable to inspect local test accounts.' });
+      }
+    });
+
+    router.post('/dev/test-accounts/delete-all', rateLimit(10, 60_000), async (req, res) => {
+      if (!authorizeDevOwner(req, res)) return;
+
+      const parsed = devDeleteAllSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message || 'Invalid deletion confirmation payload.'
+        });
+        return;
+      }
+
+      try {
+        const currentSessionId = await resolveCurrentSessionId(req);
+        const ownerCaller: DevResetCaller = {
+          id: currentSessionId || 'dev_owner',
+          email: 'dev-owner@local',
+          role: 'ADMIN',
+          authType: 'dev_reset_secret'
+        };
+        const db = await getDb();
+        const result = deleteAllConfirmedTestAccounts(
+          db,
+          ownerCaller,
+          parsed.data.accountIds,
+          process.env,
+          persistDb
+        );
+        if (!result.ok) {
+          res.status(result.status).json({ code: result.code, error: result.error });
+          return;
+        }
+        if (result.deletedSelf) {
+          res.clearCookie(COOKIE_NAME, { path: '/' });
+          clearPendingVerificationCookie(res);
+        }
+        res.status(200).json({
+          success: true,
+          deletedAccounts: result.deletedAccounts,
+          deletedCounts: result.deletedCounts,
+          totalRowsDeleted: result.totalRowsDeleted,
+          deletedSelf: result.deletedSelf
+        });
+      } catch {
+        res.status(500).json({ error: 'Unable to delete local test accounts right now.' });
+      }
+    });
+  }
 
   router.post('/auth/forgot-password', rateLimit(10, 60_000), async (req, res) => {
     const email = String(req.body?.email || '').trim();
@@ -1299,6 +1917,13 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
         });
         return;
       }
+      if (isPhoneVerificationRequired(user)) {
+        sendPhoneVerificationRequired(
+          res,
+          'Verify your phone number before sending project proposals.'
+        );
+        return;
+      }
       const db = await getDb();
       const project = queryOne<{
         id: string;
@@ -1802,6 +2427,10 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
   // ============================================================================
   // 4. APPLICANT DASHBOARD, DIGITAL CV, RECOMMENDATIONS & APPLICATIONS
   // ============================================================================
+  // Block all /api/applicant/* dashboard endpoints for email-verified, phone-pending new Workers.
+  // Legacy Workers (is_legacy_account = 1) retain unrestricted access.
+  router.use('/applicant', requireAuth(['USER']), requirePhoneVerifiedIfNewWorker);
+
   router.get('/applicant/overview', requireAuth(['USER']), async (req: AuthedRequest, res) => {
     const db = await getDb();
     const userId = req.user!.id;
@@ -2340,6 +2969,13 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
       });
       return;
     }
+    if (isPhoneVerificationRequired(user)) {
+      sendPhoneVerificationRequired(
+        res,
+        'Verify your phone number before submitting applications.'
+      );
+      return;
+    }
 
     const db = await getDb();
     const userId = user.id;
@@ -2439,6 +3075,10 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
   });
 
   router.get('/notifications', requireAuth(), async (req: AuthedRequest, res) => {
+    if (isPhoneVerificationRequired(req.user!)) {
+      sendPhoneVerificationRequired(res);
+      return;
+    }
     const db = await getDb();
     const rows = queryAll<Record<string, unknown>>(
       db,
@@ -2459,6 +3099,10 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
   });
 
   router.post('/notifications/read-all', requireAuth(), async (req: AuthedRequest, res) => {
+    if (isPhoneVerificationRequired(req.user!)) {
+      sendPhoneVerificationRequired(res);
+      return;
+    }
     const db = await getDb();
     runStmt(db, `UPDATE notifications SET is_read = 1 WHERE user_id = ?`, [req.user!.id]);
     persistDb();

@@ -6,7 +6,9 @@ import http from 'node:http';
 import express from 'express';
 import cookieParser from 'cookie-parser';
 import jwt from 'jsonwebtoken';
+import crypto from 'node:crypto';
 import type { EmailProviderAdapter, NormalizedEmailMessage } from '../src/server/emailService.ts';
+import type { SmsProviderAdapter } from '../src/server/phoneService.ts';
 
 const origCwd = process.cwd();
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wv-reg-access-test-'));
@@ -76,6 +78,27 @@ async function runRegistrationAccessTests() {
       }
     };
 
+    const sentSmsOtps: string[] = [];
+    const testHmacSecret = crypto.randomBytes(32).toString('hex');
+    const mockSmsProvider: SmsProviderAdapter = {
+      name: 'textbee',
+      async send(message) {
+        const match = message.body.match(/\b(\d{6})\b/);
+        assert.ok(match, 'SMS body must include 6-digit OTP');
+        sentSmsOtps.push(match[1]);
+        return {
+          ok: true,
+          deliveryStatus: 'SENT',
+          provider: 'textbee',
+          messageId: `reg_sms_mock_${sentSmsOtps.length}`
+        };
+      }
+    };
+    const smsTestEnv = {
+      PHONE_OTP_HMAC_SECRET: testHmacSecret,
+      TEXTBEE_API_KEY: 'mock_textbee_api_key_for_tests'
+    };
+
     const app = express();
     app.use(express.json());
     app.use(cookieParser());
@@ -83,7 +106,12 @@ async function runRegistrationAccessTests() {
       '/api',
       apiMod.createApiRouter({
         emailOptions: { env: { APP_URL: 'https://app.example.test' } },
-        emailProvider: mockProvider
+        emailProvider: mockProvider,
+        phoneVerificationDeps: {
+          env: smsTestEnv,
+          smsOptions: { env: smsTestEnv },
+          smsProvider: mockSmsProvider
+        }
       })
     );
 
@@ -154,11 +182,39 @@ async function runRegistrationAccessTests() {
     // -------------------------------------------------------------------------
     // Tests 1–8: New worker registration (pending, NULL profile, hashed token, restricted cookie only)
     // -------------------------------------------------------------------------
+    // Direct API validation enforcement (matches workerAccountCreationSchema on frontend)
+    const weakPwReg = await postJson('/api/auth/register/applicant', {
+      fullName: 'Weak Password User',
+      email: 'weak.pw@example.test',
+      password: 'Password123',
+      confirmPassword: 'Password123',
+      country: 'Canada',
+      phoneCountry: 'CA',
+      phone: '416 555 0101',
+      accountType: 'USER'
+    });
+    assert.equal(weakPwReg.status, 400, 'Direct API must reject password missing special character');
+
+    const mismatchPwReg = await postJson('/api/auth/register/applicant', {
+      fullName: 'Mismatch Password User',
+      email: 'mismatch.pw@example.test',
+      password: 'Password123!',
+      confirmPassword: 'Password123?',
+      country: 'Canada',
+      phoneCountry: 'CA',
+      phone: '416 555 0102',
+      accountType: 'USER'
+    });
+    assert.equal(mismatchPwReg.status, 400, 'Direct API must reject mismatched confirmPassword');
+
     const regResp = await postJson('/api/auth/register/applicant', {
       fullName: '  Nadia Hassan  ',
       email: 'Nadia.Hassan@Example.Test',
-      password: 'Password123',
+      password: 'Password123!',
+      confirmPassword: 'Password123!',
       country: 'Canada',
+      phoneCountry: 'CA',
+      phone: '416 555 0199',
       accountType: 'USER'
     });
 
@@ -198,6 +254,8 @@ async function runRegistrationAccessTests() {
     assert.equal(userRow?.country, 'Canada'); // Test 4
     assert.equal(userRow?.email_verified, 0); // Test 1
     assert.equal(userRow?.email_verified_at, null);
+    assert.equal(userRow?.phone_e164, '+14165550199');
+    assert.equal(userRow?.verified_phone_e164, null);
     assert.equal(userRow?.phone_verified, 0); // Test 3
     assert.equal(userRow?.phone_verified_at, null);
     assert.equal(userRow?.is_legacy_account, 0);
@@ -239,8 +297,11 @@ async function runRegistrationAccessTests() {
     const dupPending = await postJson('/api/auth/register/applicant', {
       fullName: 'Duplicate Nadia',
       email: 'NADIA.HASSAN@example.test',
-      password: 'Password123',
+      password: 'Password123!',
+      confirmPassword: 'Password123!',
       country: 'France',
+      phoneCountry: 'FR',
+      phone: '06 12 34 56 78',
       accountType: 'USER'
     });
     assert.equal(dupPending.status, 409);
@@ -248,8 +309,11 @@ async function runRegistrationAccessTests() {
     const dupLegacy = await postJson('/api/auth/register/applicant', {
       fullName: 'Duplicate Legacy',
       email: 'APPLICANT@GLOBALHUB.ORG',
-      password: 'Password123',
+      password: 'Password123!',
+      confirmPassword: 'Password123!',
       country: 'France',
+      phoneCountry: 'FR',
+      phone: '06 12 34 56 79',
       accountType: 'USER'
     });
     assert.equal(dupLegacy.status, 409);
@@ -261,8 +325,11 @@ async function runRegistrationAccessTests() {
     const regFailResp = await postJson('/api/auth/register/applicant', {
       fullName: 'Tariq Failed',
       email: 'tariq.fail@example.test',
-      password: 'Password123',
+      password: 'Password123!',
+      confirmPassword: 'Password123!',
       country: 'Kenya',
+      phoneCountry: 'KE',
+      phone: '0712 345678',
       accountType: 'USER'
     });
     shouldFailDelivery = false;
@@ -302,7 +369,7 @@ async function runRegistrationAccessTests() {
 
     const pendingLogin = await postJson('/api/auth/login', {
       email: 'NADIA.HASSAN@example.test',
-      password: 'Password123'
+      password: 'Password123!'
     });
     assert.equal(pendingLogin.status, 403);
     assert.equal(pendingLogin.json.code, 'EMAIL_VERIFICATION_REQUIRED');
@@ -360,7 +427,8 @@ async function runRegistrationAccessTests() {
     assert.equal(meUnverified.json.user, null);
 
     // -------------------------------------------------------------------------
-    // Tests 13 & 14: Verify email -> normal login works even with PHONE_VERIFICATION_PENDING
+    // Tests 13 & 14: Email verified + phone pending -> blocked from dashboard/apply/proposals,
+    // allowed ONLY on /api/auth/phone/* until OTP verification succeeds.
     // -------------------------------------------------------------------------
     const verifyRes = await postJson(
       '/api/auth/verify-email',
@@ -372,7 +440,7 @@ async function runRegistrationAccessTests() {
 
     const verifiedLogin = await postJson('/api/auth/login', {
       email: 'nadia.hassan@example.test',
-      password: 'Password123'
+      password: 'Password123!'
     });
     assert.equal(verifiedLogin.status, 200);
     assert.ok(verifiedLogin.json.token);
@@ -383,10 +451,101 @@ async function runRegistrationAccessTests() {
     assert.equal(verifiedUserJson.phoneVerified, false);
     assert.equal(verifiedUserJson.onboardingStatus, 'PHONE_VERIFICATION_PENDING');
 
+    // Direct dashboard API, notifications, apply & proposal calls MUST be blocked (403 PHONE_VERIFICATION_REQUIRED)
+    for (const [method, route, body] of [
+      ['GET', '/api/applicant/overview', undefined],
+      ['GET', '/api/applicant/profile', undefined],
+      ['GET', '/api/applicant/applications', undefined],
+      ['GET', '/api/applicant/recommendations', undefined],
+      ['GET', '/api/applicant/saved', undefined],
+      ['GET', '/api/applicant/export-data', undefined],
+      ['GET', '/api/notifications', undefined],
+      ['POST', '/api/notifications/read-all', {}],
+      [
+        'POST',
+        `/api/opportunities/${internalOpp.id}/apply`,
+        { coverLetter: 'Trying to bypass phone verification for a job application.' }
+      ],
+      [
+        'POST',
+        '/api/paid-projects/proj_step4_test/proposals',
+        {
+          coverLetter: 'Trying to bypass phone verification with a detailed project proposal.',
+          bidAmount: 1000,
+          deliveryDays: 7
+        }
+      ]
+    ] as const) {
+      const blockedRes: Response = await fetch(`${baseUrl}${route}`, {
+        method,
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: verifiedSessionCookie
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined
+      });
+      const blockedJson = (await blockedRes.json()) as Record<string, unknown>;
+      assert.equal(blockedRes.status, 403, `Phone-pending Worker must be blocked from ${method} ${route}`);
+      assert.equal(blockedJson.code, 'PHONE_VERIFICATION_REQUIRED');
+    }
+
+    // All 4 phone verification endpoints MUST remain accessible while phone-pending
+    const phoneStatusPending = await getJson('/api/auth/phone/status', {
+      Cookie: verifiedSessionCookie
+    });
+    assert.equal(phoneStatusPending.status, 200);
+    assert.equal(phoneStatusPending.json.phoneVerified, false);
+    assert.equal(phoneStatusPending.json.hasPendingPhone, true);
+
+    const changePhonePending = await postJson(
+      '/api/auth/phone/change-pending-phone',
+      {
+        currentPassword: 'Password123!',
+        phoneCountry: 'CA',
+        phone: '416 555 0188',
+        channel: 'SMS'
+      },
+      { Cookie: verifiedSessionCookie }
+    );
+    assert.equal(changePhonePending.status, 200);
+    assert.equal(changePhonePending.json.smsSent, true);
+    const otpAfterChange = sentSmsOtps[sentSmsOtps.length - 1];
+
+    // send-otp endpoint also remains accessible (returns 429 cooldown instead of 403 restriction)
+    const sendCooldownCheck = await postJson(
+      '/api/auth/phone/send-otp',
+      { phoneCountry: 'CA', phone: '416 555 0188', channel: 'SMS' },
+      { Cookie: verifiedSessionCookie }
+    );
+    assert.equal(sendCooldownCheck.status, 429);
+    assert.equal(sendCooldownCheck.json.code, 'COOLDOWN_ACTIVE');
+
+    // Complete OTP verification -> onboarding_status = VERIFIED_PENDING_ONBOARDING (not COMPLETED)
+    const verifyPhoneRes = await postJson(
+      '/api/auth/phone/verify-otp',
+      { code: otpAfterChange },
+      { Cookie: verifiedSessionCookie }
+    );
+    assert.equal(verifyPhoneRes.status, 200);
+    assert.equal(verifyPhoneRes.json.verified, true);
+    assert.equal(verifyPhoneRes.json.onboardingStatus, 'VERIFIED_PENDING_ONBOARDING');
+
+    // Normal Worker access is immediately restored using the same session cookie
+    const meAfterPhone = await getJson('/api/auth/me', { Cookie: verifiedSessionCookie });
+    assert.equal(meAfterPhone.status, 200);
+    const meUser = meAfterPhone.json.user as Record<string, unknown>;
+    assert.equal(meUser.phoneVerified, true);
+    assert.equal(meUser.onboardingStatus, 'VERIFIED_PENDING_ONBOARDING');
+
     const overviewVerified = await getJson('/api/applicant/overview', {
       Cookie: verifiedSessionCookie
     });
     assert.equal(overviewVerified.status, 200);
+
+    const notifVerified = await getJson('/api/notifications', {
+      Cookie: verifiedSessionCookie
+    });
+    assert.equal(notifVerified.status, 200);
 
     const applyVerified = await postJson(
       `/api/opportunities/${internalOpp.id}/apply`,
@@ -459,7 +618,7 @@ async function runRegistrationAccessTests() {
     assert.equal(compDash.status, 200);
 
     // -------------------------------------------------------------------------
-    // Test 17: Admin login remains unchanged
+    // Test 17: Admin & Super Admin login and access remain unchanged
     // -------------------------------------------------------------------------
     const adminLogin = await postJson('/api/auth/login', {
       email: 'admin@globalhub.org',
@@ -470,7 +629,18 @@ async function runRegistrationAccessTests() {
     const adminOverview = await getJson('/api/admin/overview', { Cookie: adminCookie });
     assert.equal(adminOverview.status, 200);
 
-    console.log('ALL REGISTRATION & ACCESS TESTS PASSED: 18 integration checks verified on isolated DB.');
+    const superAdminLogin = await postJson('/api/auth/login', {
+      email: 'superadmin@globalhub.org',
+      password: 'DemoPass123!'
+    });
+    assert.equal(superAdminLogin.status, 200);
+    const superAdminCookie = getCookiePair(superAdminLogin.setCookies, 'goh_session')!;
+    const superAdminOverview = await getJson('/api/admin/overview', { Cookie: superAdminCookie });
+    assert.equal(superAdminOverview.status, 200);
+    const superAdminNotifs = await getJson('/api/notifications', { Cookie: superAdminCookie });
+    assert.equal(superAdminNotifs.status, 200);
+
+    console.log('ALL REGISTRATION & ACCESS TESTS PASSED: phone-pending restrictions, /api/auth/phone/* access, OTP restoration, legacy, Company, Admin & Super Admin verified on isolated DB.');
   } finally {
     if (server) {
       await new Promise<void>((resolve) => server!.close(() => resolve()));

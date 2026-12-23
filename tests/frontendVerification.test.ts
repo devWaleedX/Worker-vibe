@@ -4,25 +4,34 @@ import {
   workerAccountCreationSchema
 } from '../src/shared/validation.ts';
 import { ApiError, apiFetch } from '../src/lib/api.ts';
+import {
+  getDefaultDashboardPath,
+  isWorkerPhoneVerificationPending
+} from '../src/context/AuthContext.tsx';
 
 async function runFrontendVerificationTests() {
-  // 1. Valid worker registration payload (matching strong passwords, email normalized)
+  // 1. Valid worker registration payload (matching strong passwords, email & phone normalized)
   const valid = workerAccountCreationSchema.safeParse({
     fullName: 'Nadia El-Sayed',
     email: '  Nadia.Test@Example.COM  ',
     country: 'Canada',
+    phoneCountry: 'CA',
+    phone: '416 555 0199',
     password: 'StrongPassword1!',
     confirmPassword: 'StrongPassword1!',
     accountType: 'USER'
   });
   assert.equal(valid.success, true);
   assert.equal(valid.data.email, 'nadia.test@example.com');
+  assert.equal(valid.data.phone, '+14165550199');
 
   // 2. Mismatched passwords rejected
   const mismatch = workerAccountCreationSchema.safeParse({
     fullName: 'Nadia El-Sayed',
     email: 'nadia@example.com',
     country: 'Canada',
+    phoneCountry: 'CA',
+    phone: '416 555 0199',
     password: 'StrongPassword1!',
     confirmPassword: 'DifferentPassword1!',
     accountType: 'USER'
@@ -36,6 +45,8 @@ async function runFrontendVerificationTests() {
       fullName: 'Nadia El-Sayed',
       email: 'nadia@example.com',
       country: 'Canada',
+      phoneCountry: 'CA',
+      phone: '416 555 0199',
       password: weak,
       confirmPassword: weak,
       accountType: 'USER'
@@ -48,6 +59,8 @@ async function runFrontendVerificationTests() {
     fullName: 'Nadia El-Sayed',
     email: 'nadia@example.com',
     country: '',
+    phoneCountry: 'CA',
+    phone: '416 555 0199',
     password: 'StrongPassword1!',
     confirmPassword: 'StrongPassword1!',
     accountType: 'USER'
@@ -113,7 +126,62 @@ async function runFrontendVerificationTests() {
     globalThis.fetch = origFetch;
   }
 
-  console.log('ALL FRONTEND VERIFICATION CONTRACT TESTS PASSED: 6 groups verified.');
+  // 7. Frontend redirect & phone-pending helper checks
+  assert.equal(getDefaultDashboardPath(null), '/auth');
+  assert.equal(
+    getDefaultDashboardPath({
+      id: 'u1', email: 'a@b.c', fullName: 'A', role: 'USER', country: 'CA',
+      emailVerified: false, phoneVerified: false, isLegacyAccount: false
+    }),
+    '/verify-email'
+  );
+  const phonePendingUser = {
+    id: 'u2', email: 'a@b.c', fullName: 'A', role: 'USER' as const, country: 'CA',
+    emailVerified: true, phoneVerified: false, isLegacyAccount: false,
+    onboardingStatus: 'PHONE_VERIFICATION_PENDING' as const
+  };
+  assert.equal(isWorkerPhoneVerificationPending(phonePendingUser), true);
+  assert.equal(getDefaultDashboardPath(phonePendingUser), '/verify-phone');
+
+  const phoneVerifiedUser = {
+    ...phonePendingUser,
+    phoneVerified: true,
+    onboardingStatus: 'VERIFIED_PENDING_ONBOARDING' as const
+  };
+  assert.equal(isWorkerPhoneVerificationPending(phoneVerifiedUser), false);
+  assert.equal(getDefaultDashboardPath(phoneVerifiedUser), '/dashboard');
+
+  const legacyWorker = {
+    id: 'u3', email: 'l@b.c', fullName: 'L', role: 'USER' as const, country: 'JO',
+    emailVerified: true, phoneVerified: false, isLegacyAccount: true,
+    onboardingStatus: 'LEGACY_PHONE_PENDING' as const
+  };
+  assert.equal(isWorkerPhoneVerificationPending(legacyWorker), false);
+  assert.equal(getDefaultDashboardPath(legacyWorker), '/dashboard');
+
+  assert.equal(
+    getDefaultDashboardPath({
+      id: 'c1', email: 'c@b.c', fullName: 'C', role: 'COMPANY', country: 'DE',
+      emailVerified: true, phoneVerified: false, isLegacyAccount: true
+    }),
+    '/company/dashboard'
+  );
+  assert.equal(
+    getDefaultDashboardPath({
+      id: 'a1', email: 'ad@b.c', fullName: 'Ad', role: 'ADMIN', country: 'US',
+      emailVerified: true, phoneVerified: false, isLegacyAccount: true
+    }),
+    '/admin/dashboard'
+  );
+  assert.equal(
+    getDefaultDashboardPath({
+      id: 's1', email: 'sa@b.c', fullName: 'SA', role: 'SUPER_ADMIN', country: 'US',
+      emailVerified: true, phoneVerified: false, isLegacyAccount: true
+    }),
+    '/admin/dashboard'
+  );
+
+  console.log('ALL FRONTEND VERIFICATION CONTRACT TESTS PASSED: 7 groups verified.');
 }
 
 runFrontendVerificationTests().catch((err) => {

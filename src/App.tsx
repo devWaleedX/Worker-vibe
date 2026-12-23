@@ -33,6 +33,7 @@ import {
 } from './web/PublicPages.tsx';
 import { AuthPage } from './auth/AuthPage.tsx';
 import { VerifyEmailPage } from './auth/VerifyEmailPage.tsx';
+import { VerifyPhonePlaceholder } from './auth/VerifyPhonePlaceholder.tsx';
 
 // Code-split Authenticated Dashboard Bundles for Fast Initial Paint
 const ApplicantOverviewPage = lazy(() =>
@@ -340,6 +341,7 @@ export default function App() {
                 {/* Authentication */}
                 <Route path="/auth" element={<AuthPage />} />
                 <Route path="/verify-email" element={<VerifyEmailPage />} />
+                <Route path="/verify-phone" element={<VerifyPhonePlaceholder />} />
 
                 {/* Application B: Authenticated Applicant, Company & Admin Dashboards */}
                 <Route path="/dashboard" element={<ApplicantOverviewPage />} />

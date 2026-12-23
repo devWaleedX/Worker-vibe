@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Link, useLocation } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
   BadgeCheck,
@@ -31,6 +31,8 @@ interface VerifyEmailResponse {
   success: boolean;
   verified: boolean;
   onboardingStatus: 'PHONE_VERIFICATION_PENDING';
+  phoneVerificationSessionIssued?: boolean;
+  redirectTo?: string;
   message: string;
 }
 
@@ -50,6 +52,7 @@ interface ChangePendingEmailResponse {
   deliveryStatus: 'SENT';
   email: string;
   expiresAt: string;
+  cooldownSeconds?: number;
   message: string;
 }
 
@@ -72,8 +75,9 @@ function getFriendlyVerifyError(code: string | undefined, fallback: string): str
 
 export function VerifyEmailPage() {
   const location = useLocation();
+  const navigate = useNavigate();
   const navState = (location.state as PendingNavState | null) ?? null;
-  const { user, refreshUser } = useAuth();
+  const { user, setUser, refreshUser } = useAuth();
   const { showToast } = useToast();
 
   // Capture URL token once without keeping it in browser state or displaying it.
@@ -168,8 +172,20 @@ export function VerifyEmailPage() {
           body: JSON.stringify({ token: rawToken.trim() })
         });
         if (!isMountedRef.current) return;
+        const message = res.message || 'Your email address has been verified.';
+        if (res.verified && res.phoneVerificationSessionIssued) {
+          setUser(null);
+          navigate('/verify-phone', {
+            replace: true,
+            state: {
+              fromEmailVerification: true,
+              message
+            }
+          });
+          return;
+        }
         setVerifyStatus('success');
-        setVerifyMessage(res.message || 'Your email address has been verified.');
+        setVerifyMessage(message);
         await refreshUser();
       } catch (err) {
         if (!isMountedRef.current) return;
@@ -181,7 +197,7 @@ export function VerifyEmailPage() {
         );
       }
     })();
-  }, [refreshUser]);
+  }, [navigate, refreshUser, setUser]);
 
   const handleResend = async () => {
     if (resending || cooldownSeconds > 0) return;
@@ -268,6 +284,9 @@ export function VerifyEmailPage() {
       setSessionExpired(false);
       setPendingEmail(res.email);
       setEmailSentStatus('sent');
+      if (typeof res.cooldownSeconds === 'number' && res.cooldownSeconds > 0) {
+        setCooldownSeconds(Math.ceil(res.cooldownSeconds));
+      }
       setShowChangeEmail(false);
       setStatusBanner({
         tone: 'success',

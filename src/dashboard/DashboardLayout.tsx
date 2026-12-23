@@ -20,7 +20,7 @@ import {
   X,
   ArrowUpRight
 } from 'lucide-react';
-import { useAuth } from '../context/AuthContext.tsx';
+import { isWorkerPhoneVerificationPending, useAuth } from '../context/AuthContext.tsx';
 import { apiFetch } from '../lib/api.ts';
 import type { NotificationRecord, UserRole } from '../shared/types.ts';
 
@@ -47,7 +47,7 @@ export function DashboardLayout({
   const { data: notifData } = useQuery({
     queryKey: ['user-notifications', user?.id],
     queryFn: () => apiFetch<{ notifications: NotificationRecord[] }>('/notifications'),
-    enabled: Boolean(user)
+    enabled: Boolean(user && !isWorkerPhoneVerificationPending(user))
   });
 
   if (isLoading) {
@@ -64,6 +64,10 @@ export function DashboardLayout({
 
   if (user.role === 'USER' && !user.emailVerified && !user.isLegacyAccount) {
     return <Navigate to="/verify-email" replace />;
+  }
+
+  if (isWorkerPhoneVerificationPending(user)) {
+    return <Navigate to="/verify-phone" replace />;
   }
 
   if (!allowedRoles.includes(user.role)) {

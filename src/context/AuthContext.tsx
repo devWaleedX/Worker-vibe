@@ -53,9 +53,23 @@ export function useAuth() {
   return useContext(AuthContext);
 }
 
+export function isWorkerPhoneVerificationPending(
+  user: Pick<AuthUser, 'role' | 'emailVerified' | 'phoneVerified' | 'isLegacyAccount'> | null | undefined
+): boolean {
+  if (!user) return false;
+  return (
+    user.role === 'USER' &&
+    !user.isLegacyAccount &&
+    Boolean(user.emailVerified) &&
+    !user.phoneVerified
+  );
+}
+
 export function getDefaultDashboardPath(user: AuthUser | null): string {
   if (!user) return '/auth';
   if (user.role === 'COMPANY') return '/company/dashboard';
   if (user.role === 'ADMIN' || user.role === 'SUPER_ADMIN') return '/admin/dashboard';
+  if (!user.emailVerified && !user.isLegacyAccount) return '/verify-email';
+  if (isWorkerPhoneVerificationPending(user)) return '/verify-phone';
   return '/dashboard';
 }

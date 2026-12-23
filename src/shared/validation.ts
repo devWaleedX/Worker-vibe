@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { normalizePhoneToE164 } from './phone.ts';
 
 export const applicantRegisterSchema = z.object({
   fullName: z.string().min(2, 'Full name must be at least 2 characters').max(100),
@@ -167,6 +168,16 @@ export const workerAccountCreationSchema = z
       .trim()
       .min(2, 'Select your country of residence')
       .max(100, 'Country name is too long'),
+    phoneCountry: z
+      .string()
+      .trim()
+      .max(10, 'Select a valid country calling code')
+      .optional(),
+    phone: z
+      .string()
+      .trim()
+      .min(1, 'Phone number is required')
+      .max(30, 'Phone number is too long'),
     password: z
       .string()
       .min(8, 'Password must be at least 8 characters')
@@ -178,9 +189,31 @@ export const workerAccountCreationSchema = z
     confirmPassword: z.string().min(1, 'Confirm your password'),
     accountType: z.literal('USER').default('USER')
   })
-  .refine((data) => data.password === data.confirmPassword, {
-    message: 'Passwords do not match',
-    path: ['confirmPassword']
+  .superRefine((data, ctx) => {
+    if (data.password !== data.confirmPassword) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Passwords do not match',
+        path: ['confirmPassword']
+      });
+    }
+
+    const phoneResult = normalizePhoneToE164(data.phone, data.phoneCountry);
+    if (!phoneResult.ok) {
+      ctx.addIssue({
+        code: 'custom',
+        message: phoneResult.error,
+        path: [phoneResult.code === 'INVALID_COUNTRY_CODE' ? 'phoneCountry' : 'phone']
+      });
+    }
+  })
+  .transform((data) => {
+    const phoneResult = normalizePhoneToE164(data.phone, data.phoneCountry);
+    return {
+      ...data,
+      phone: phoneResult.ok ? phoneResult.e164 : data.phone,
+      phoneCountry: phoneResult.ok ? phoneResult.country : data.phoneCountry
+    };
   });
 
 export const verifyEmailSchema = z.object({
@@ -208,14 +241,38 @@ export const changePendingEmailSchema = z.object({
     .transform((val) => val.toLowerCase())
 });
 
-export const sendPhoneOtpSchema = z.object({
-  phone: z
-    .string()
-    .trim()
-    .min(6, 'Enter a valid phone number')
-    .max(30, 'Phone number is too long'),
-  channel: z.enum(['SMS', 'WHATSAPP'])
-});
+export const sendPhoneOtpSchema = z
+  .object({
+    phoneCountry: z
+      .string()
+      .trim()
+      .max(10, 'Select a valid country calling code')
+      .optional(),
+    phone: z
+      .string()
+      .trim()
+      .min(1, 'Phone number is required')
+      .max(30, 'Phone number is too long'),
+    channel: z.literal('SMS').default('SMS')
+  })
+  .superRefine((data, ctx) => {
+    const phoneResult = normalizePhoneToE164(data.phone, data.phoneCountry);
+    if (!phoneResult.ok) {
+      ctx.addIssue({
+        code: 'custom',
+        message: phoneResult.error,
+        path: [phoneResult.code === 'INVALID_COUNTRY_CODE' ? 'phoneCountry' : 'phone']
+      });
+    }
+  })
+  .transform((data) => {
+    const phoneResult = normalizePhoneToE164(data.phone, data.phoneCountry);
+    return {
+      ...data,
+      phone: phoneResult.ok ? phoneResult.e164 : data.phone,
+      phoneCountry: phoneResult.ok ? phoneResult.country : data.phoneCountry
+    };
+  });
 
 export const verifyPhoneOtpSchema = z.object({
   code: z
@@ -224,12 +281,40 @@ export const verifyPhoneOtpSchema = z.object({
     .regex(/^\d{6}$/, 'Enter the 6-digit verification code')
 });
 
-export const changePendingPhoneSchema = z.object({
-  phone: z
-    .string()
-    .trim()
-    .min(6, 'Enter a valid phone number')
-    .max(30, 'Phone number is too long'),
-  channel: z.enum(['SMS', 'WHATSAPP'])
-});
+export const changePendingPhoneSchema = z
+  .object({
+    currentPassword: z
+      .string()
+      .min(1, 'Current password is required')
+      .max(128, 'Password is too long'),
+    phoneCountry: z
+      .string()
+      .trim()
+      .max(10, 'Select a valid country calling code')
+      .optional(),
+    phone: z
+      .string()
+      .trim()
+      .min(1, 'Phone number is required')
+      .max(30, 'Phone number is too long'),
+    channel: z.literal('SMS').default('SMS')
+  })
+  .superRefine((data, ctx) => {
+    const phoneResult = normalizePhoneToE164(data.phone, data.phoneCountry);
+    if (!phoneResult.ok) {
+      ctx.addIssue({
+        code: 'custom',
+        message: phoneResult.error,
+        path: [phoneResult.code === 'INVALID_COUNTRY_CODE' ? 'phoneCountry' : 'phone']
+      });
+    }
+  })
+  .transform((data) => {
+    const phoneResult = normalizePhoneToE164(data.phone, data.phoneCountry);
+    return {
+      ...data,
+      phone: phoneResult.ok ? phoneResult.e164 : data.phone,
+      phoneCountry: phoneResult.ok ? phoneResult.country : data.phoneCountry
+    };
+  });
 

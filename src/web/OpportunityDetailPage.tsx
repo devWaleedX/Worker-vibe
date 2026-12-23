@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import type { OpportunityRecord, FullApplicantProfile } from '../shared/types.ts';
 import {
+  ApiError,
   apiFetch,
   formatFundingType,
   formatOpportunityType,
@@ -22,7 +23,7 @@ import {
   getDeadlineInfo,
   syncDocumentMeta
 } from '../lib/api.ts';
-import { useAuth } from '../context/AuthContext.tsx';
+import { isWorkerPhoneVerificationPending, useAuth } from '../context/AuthContext.tsx';
 import { useToast } from '../context/ToastContext.tsx';
 import { OpportunityCard } from '../components/OpportunityCard.tsx';
 
@@ -63,7 +64,7 @@ export function OpportunityDetailPage() {
   const { data: applicantProfileData } = useQuery({
     queryKey: ['applicant-profile-for-apply'],
     queryFn: () => apiFetch<{ profile: FullApplicantProfile }>('/applicant/profile'),
-    enabled: Boolean(user && user.role === 'USER' && applyModalOpen)
+    enabled: Boolean(user && user.role === 'USER' && !isWorkerPhoneVerificationPending(user) && applyModalOpen)
   });
 
   useEffect(() => {
@@ -187,6 +188,12 @@ export function OpportunityDetailPage() {
       queryClient.invalidateQueries({ queryKey: ['opportunity-detail', slug] });
       showToast('Application submitted! Track live progress in your dashboard.', 'success');
     } catch (err) {
+      if (err instanceof ApiError && err.code === 'PHONE_VERIFICATION_REQUIRED') {
+        setApplyModalOpen(false);
+        showToast('Verify your phone number before submitting applications.', 'info');
+        navigate('/verify-phone');
+        return;
+      }
       showToast((err as Error).message, 'error');
     } finally {
       setSubmittingApp(false);
@@ -517,6 +524,11 @@ export function OpportunityDetailPage() {
                     }
                     if (user.role !== 'USER') {
                       showToast('Switch to an Applicant account to submit candidate applications.', 'info');
+                      return;
+                    }
+                    if (isWorkerPhoneVerificationPending(user)) {
+                      showToast('Verify your phone number before submitting applications.', 'info');
+                      navigate('/verify-phone');
                       return;
                     }
                     setApplyModalOpen(true);

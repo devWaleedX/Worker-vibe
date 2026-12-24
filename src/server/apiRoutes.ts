@@ -43,6 +43,10 @@ import {
   setPendingPhoneVerificationCookie
 } from './pendingPhoneSession.ts';
 import {
+  confirmRegistrationFeeDemo,
+  getRegistrationFeeStatus
+} from './registrationFee.ts';
+import {
   DEV_RESET_CONFIRMATION_PHRASE,
   DEV_RESET_CSRF_HEADER,
   DEV_RESET_CSRF_HEADER_VALUE,
@@ -71,14 +75,19 @@ import {
   changePendingPhoneSchema
 } from '../shared/validation.ts';
 import { normalizePhoneToE164 } from '../shared/phone.ts';
-import type {
-  AuthUser,
-  FullApplicantProfile,
-  OnboardingStatus,
-  PaidProjectRecord,
-  PlatformStats,
-  ProjectProposalRecord,
-  UserRole
+import {
+  isRegistrationFeeExemptAccount,
+  isRegistrationFeePaid,
+  type AuthUser,
+  type FullApplicantProfile,
+  type OnboardingStatus,
+  type PaidProjectRecord,
+  type PlatformStats,
+  type ProjectProposalRecord,
+  type RegistrationFeeCurrency,
+  type RegistrationFeeMode,
+  type RegistrationFeeStatus,
+  type UserRole
 } from '../shared/types.ts';
 
 function mapPaidProject(row: Record<string, unknown>): PaidProjectRecord {
@@ -316,7 +325,11 @@ async function resolveAuthUser(req: Request): Promise<AuthUser | null> {
     const row = queryOne<Record<string, unknown>>(
       db,
       `SELECT id, email, full_name, role, country, email_verified, email_verified_at,
-              phone_verified, is_legacy_account, onboarding_status, is_suspended, deleted_at
+              phone_verified, is_legacy_account, onboarding_status,
+              registration_fee_status, registration_fee_mode,
+              registration_fee_amount_cents, registration_fee_currency,
+              registration_fee_updated_at,
+              is_suspended, deleted_at
        FROM users WHERE id = ?`,
       [decoded.sub]
     );
@@ -356,6 +369,22 @@ async function resolveAuthUser(req: Request): Promise<AuthUser | null> {
       onboardingStatus: row.onboarding_status
         ? (String(row.onboarding_status) as OnboardingStatus)
         : undefined,
+      registrationFeeStatus: row.registration_fee_status
+        ? (String(row.registration_fee_status) as RegistrationFeeStatus)
+        : undefined,
+      registrationFeeMode: row.registration_fee_mode
+        ? (String(row.registration_fee_mode) as RegistrationFeeMode)
+        : undefined,
+      registrationFeeAmountCents:
+        row.registration_fee_amount_cents !== undefined && row.registration_fee_amount_cents !== null
+          ? Number(row.registration_fee_amount_cents)
+          : undefined,
+      registrationFeeCurrency: row.registration_fee_currency
+        ? (String(row.registration_fee_currency) as RegistrationFeeCurrency)
+        : undefined,
+      registrationFeeUpdatedAt: row.registration_fee_updated_at
+        ? String(row.registration_fee_updated_at)
+        : null,
       companyId,
       companySlug
     };
@@ -405,6 +434,87 @@ function requirePhoneVerifiedIfNewWorker(
 ): void {
   if (req.user && isPhoneVerificationRequired(req.user)) {
     sendPhoneVerificationRequired(res);
+    return;
+  }
+  next();
+}
+
+function isRegistrationFeeUnpaidForNewWorker(user: AuthUser): boolean {
+  return (
+    !isRegistrationFeeExemptAccount(user) &&
+    Boolean(user.emailVerified) &&
+    Boolean(user.phoneVerified) &&
+    user.registrationFeeStatus !== 'DEMO_COMPLETED' &&
+    !isRegistrationFeePaid(user.registrationFeeStatus, user.registrationFeeMode)
+  );
+}
+
+function isDemoOnboardingRestrictedForNewWorker(user: AuthUser): boolean {
+  return (
+    !isRegistrationFeeExemptAccount(user) &&
+    Boolean(user.emailVerified) &&
+    Boolean(user.phoneVerified) &&
+    user.registrationFeeStatus === 'DEMO_COMPLETED' &&
+    user.registrationFeeMode === 'DEMO' &&
+    !isRegistrationFeePaid(user.registrationFeeStatus, user.registrationFeeMode)
+  );
+}
+
+function sendRegistrationFeeOrOnboardingBlocked(
+  res: Response,
+  user: AuthUser,
+  context: 'dashboard' | 'apply' | 'proposal' | 'notifications'
+): boolean {
+  if (isRegistrationFeeUnpaidForNewWorker(user)) {
+    const errorByContext = {
+      dashboard: 'Complete the one-time Worker registration fee before accessing your dashboard.',
+      apply: 'Complete the one-time Worker registration fee before submitting applications.',
+      proposal: 'Complete the one-time Worker registration fee before sending project proposals.',
+      notifications: 'Complete the one-time Worker registration fee before viewing notifications.'
+    };
+    res.status(403).json({
+      code: 'REGISTRATION_FEE_REQUIRED',
+      feeRequired: true,
+      isPaid: false,
+      registrationFeeStatus: user.registrationFeeStatus ?? 'UNPAID',
+      registrationFeeMode: user.registrationFeeMode ?? 'NONE',
+      error: errorByContext[context]
+    });
+    return true;
+  }
+
+  if (isDemoOnboardingRestrictedForNewWorker(user)) {
+    const errorByContext = {
+      dashboard:
+        'Demo registration fee step completed. No real payment was made. Your Worker dashboard remains restricted until identity verification and professional onboarding are completed.',
+      apply:
+        'Your Worker account is waiting for identity verification and professional onboarding before submitting applications. No real payment was made.',
+      proposal:
+        'Your Worker account is waiting for identity verification and professional onboarding before sending project proposals. No real payment was made.',
+      notifications:
+        'Your Worker account is waiting for identity verification and professional onboarding before accessing notifications. No real payment was made.'
+    };
+    res.status(403).json({
+      code: 'ONBOARDING_REQUIRED',
+      feeRequired: false,
+      onboardingRequired: true,
+      isPaid: false,
+      registrationFeeStatus: 'DEMO_COMPLETED',
+      registrationFeeMode: 'DEMO',
+      error: errorByContext[context]
+    });
+    return true;
+  }
+
+  return false;
+}
+
+function requireRegistrationFeeAndOnboardingIfNewWorker(
+  req: AuthedRequest,
+  res: Response,
+  next: NextFunction
+): void {
+  if (req.user && sendRegistrationFeeOrOnboardingBlocked(res, req.user, 'dashboard')) {
     return;
   }
   next();
@@ -840,6 +950,22 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
         phoneVerified: Boolean(row.phone_verified),
         isLegacyAccount,
         onboardingStatus,
+        registrationFeeStatus: row.registration_fee_status
+          ? (String(row.registration_fee_status) as RegistrationFeeStatus)
+          : undefined,
+        registrationFeeMode: row.registration_fee_mode
+          ? (String(row.registration_fee_mode) as RegistrationFeeMode)
+          : undefined,
+        registrationFeeAmountCents:
+          row.registration_fee_amount_cents !== undefined && row.registration_fee_amount_cents !== null
+            ? Number(row.registration_fee_amount_cents)
+            : undefined,
+        registrationFeeCurrency: row.registration_fee_currency
+          ? (String(row.registration_fee_currency) as RegistrationFeeCurrency)
+          : undefined,
+        registrationFeeUpdatedAt: row.registration_fee_updated_at
+          ? String(row.registration_fee_updated_at)
+          : null,
         companyId,
         companySlug
       }
@@ -1257,6 +1383,86 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
         });
       } catch {
         res.status(500).json({ error: 'Unable to update phone number right now.' });
+      }
+    }
+  );
+
+  // ============================================================================
+  // 1D. WORKER $1 USD REGISTRATION FEE — DEMO MODE ONLY (Phase 4, Step 3)
+  // No real payment processing. Requires REGISTRATION_FEE_DEMO_MODE=true to confirm.
+  // ============================================================================
+  router.get(
+    '/auth/registration-fee/status',
+    scopedRateLimit('reg-fee-status-min', 30, 60_000),
+    requireAuth(['USER']),
+    async (req: AuthedRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      try {
+        const db = await getDb();
+        const result = getRegistrationFeeStatus(db, req.user!.id);
+        if (!result.ok) {
+          res.status(result.status).json({
+            code: result.code,
+            error: result.error
+          });
+          return;
+        }
+        res.status(200).json(result.data);
+      } catch {
+        res.status(500).json({ error: 'Unable to load registration fee status right now.' });
+      }
+    }
+  );
+
+  router.post(
+    '/auth/registration-fee/demo-confirm',
+    requireSameOriginWhenPresent,
+    scopedRateLimit('reg-fee-demo-auth-guard', 30, 60_000),
+    requireAuth(['USER']),
+    scopedRateLimit('reg-fee-demo-min', 10, 60_000),
+    async (req: AuthedRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+
+      // Strictly reject any payload fields (never accept card, bank, token,
+      // transaction, amount, currency, status, or mode details).
+      const rawBody: unknown = req.body === undefined || req.body === null ? {} : req.body;
+      if (
+        typeof rawBody !== 'object' ||
+        Array.isArray(rawBody) ||
+        Object.keys(rawBody as Record<string, unknown>).length > 0
+      ) {
+        res.status(400).json({
+          code: 'UNEXPECTED_PAYMENT_PAYLOAD',
+          realPaymentProcessed: false,
+          error:
+            'Demo confirmation does not accept card, bank, payment token, transaction, or custom fee details.'
+        });
+        return;
+      }
+
+      try {
+        const db = await getDb();
+        const result = confirmRegistrationFeeDemo(db, req.user!.id);
+        if (!result.ok) {
+          res.status(result.status).json({
+            success: false,
+            code: result.code,
+            alreadyCompleted: result.alreadyCompleted,
+            demoMode: result.demoMode,
+            realPaymentProcessed: result.realPaymentProcessed ?? false,
+            isPaid: result.isPaid,
+            status: result.feeStatus,
+            mode: result.mode,
+            amountCents: result.amountCents,
+            currency: result.currency,
+            updatedAt: result.updatedAt,
+            error: result.error
+          });
+          return;
+        }
+        res.status(200).json(result.data);
+      } catch {
+        res.status(500).json({ error: 'Unable to record demo registration fee confirmation right now.' });
       }
     }
   );
@@ -1924,6 +2130,9 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
         );
         return;
       }
+      if (sendRegistrationFeeOrOnboardingBlocked(res, user, 'proposal')) {
+        return;
+      }
       const db = await getDb();
       const project = queryOne<{
         id: string;
@@ -2427,9 +2636,15 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
   // ============================================================================
   // 4. APPLICANT DASHBOARD, DIGITAL CV, RECOMMENDATIONS & APPLICATIONS
   // ============================================================================
-  // Block all /api/applicant/* dashboard endpoints for email-verified, phone-pending new Workers.
-  // Legacy Workers (is_legacy_account = 1) retain unrestricted access.
-  router.use('/applicant', requireAuth(['USER']), requirePhoneVerifiedIfNewWorker);
+  // Block all /api/applicant/* dashboard endpoints for phone-pending, fee-unpaid,
+  // and DEMO_COMPLETED (awaiting identity verification & onboarding) new Workers.
+  // Legacy Workers (is_legacy_account = 1) and PAID/LIVE accounts retain access.
+  router.use(
+    '/applicant',
+    requireAuth(['USER']),
+    requirePhoneVerifiedIfNewWorker,
+    requireRegistrationFeeAndOnboardingIfNewWorker
+  );
 
   router.get('/applicant/overview', requireAuth(['USER']), async (req: AuthedRequest, res) => {
     const db = await getDb();
@@ -2976,6 +3191,9 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
       );
       return;
     }
+    if (sendRegistrationFeeOrOnboardingBlocked(res, user, 'apply')) {
+      return;
+    }
 
     const db = await getDb();
     const userId = user.id;
@@ -3079,6 +3297,9 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
       sendPhoneVerificationRequired(res);
       return;
     }
+    if (sendRegistrationFeeOrOnboardingBlocked(res, req.user!, 'notifications')) {
+      return;
+    }
     const db = await getDb();
     const rows = queryAll<Record<string, unknown>>(
       db,
@@ -3101,6 +3322,9 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
   router.post('/notifications/read-all', requireAuth(), async (req: AuthedRequest, res) => {
     if (isPhoneVerificationRequired(req.user!)) {
       sendPhoneVerificationRequired(res);
+      return;
+    }
+    if (sendRegistrationFeeOrOnboardingBlocked(res, req.user!, 'notifications')) {
       return;
     }
     const db = await getDb();

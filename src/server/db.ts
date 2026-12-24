@@ -87,7 +87,8 @@ export async function getDb(): Promise<Database> {
       dbInstance = new SQL.Database(fileBuffer);
       const paidProjectsChanged = ensurePaidProjectsSchema(dbInstance);
       const workerVerificationChanged = ensureWorkerVerificationSchema(dbInstance);
-      if (paidProjectsChanged || workerVerificationChanged) {
+      const registrationFeeChanged = ensureRegistrationFeeSchema(dbInstance);
+      if (paidProjectsChanged || workerVerificationChanged || registrationFeeChanged) {
         persistDb();
       }
       return dbInstance;
@@ -98,6 +99,7 @@ export async function getDb(): Promise<Database> {
     initializeSchemaAndSeed(db);
     ensurePaidProjectsSchema(db);
     ensureWorkerVerificationSchema(db);
+    ensureRegistrationFeeSchema(db);
     persistDb();
     return db;
   })();
@@ -105,7 +107,10 @@ export async function getDb(): Promise<Database> {
   return initPromise;
 }
 
-function getSchemaObjectNames(db: Database, type: 'table' | 'index'): Set<string> {
+function getSchemaObjectNames(
+  db: Database,
+  type: 'table' | 'index' | 'trigger'
+): Set<string> {
   return new Set(
     queryAll<{ name: string }>(
       db,
@@ -444,6 +449,107 @@ function ensureWorkerVerificationSchema(db: Database): boolean {
   return changed;
 }
 
+/**
+ * Idempotently adds the Worker $1 USD registration fee foundation columns,
+ * single-column CHECK constraints, status/mode consistency triggers, and
+ * lookup index to the users table.
+ *
+ * Strictly additive and backward-compatible:
+ * - Does not alter onboarding_status, is_legacy_account, email_verified,
+ *   or phone_verified for any existing row.
+ * - Existing legacy Workers, Company, Admin, and Super Admin rows retain
+ *   default UNPAID / NONE metadata without marking onboarding COMPLETED.
+ * - Valid (registration_fee_status, registration_fee_mode) pairs are:
+ *   ('UNPAID', 'NONE'), ('DEMO_COMPLETED', 'DEMO'), ('PAID', 'LIVE').
+ */
+export function ensureRegistrationFeeSchema(db: Database): boolean {
+  const tables = getSchemaObjectNames(db, 'table');
+  if (!tables.has('users')) {
+    return false;
+  }
+
+  const indexes = getSchemaObjectNames(db, 'index');
+  const triggers = getSchemaObjectNames(db, 'trigger');
+  const userCols = new Set(
+    queryAll<{ name: string }>(db, `PRAGMA table_info(users)`).map((col) => col.name)
+  );
+  let changed = false;
+
+  const addUserCol = (name: string, definition: string) => {
+    if (!userCols.has(name)) {
+      db.run(`ALTER TABLE users ADD COLUMN ${name} ${definition}`);
+      userCols.add(name);
+      changed = true;
+    }
+  };
+
+  addUserCol(
+    'registration_fee_status',
+    "TEXT NOT NULL DEFAULT 'UNPAID' CHECK (registration_fee_status IN ('UNPAID', 'DEMO_COMPLETED', 'PAID'))"
+  );
+  addUserCol(
+    'registration_fee_mode',
+    "TEXT NOT NULL DEFAULT 'NONE' CHECK (registration_fee_mode IN ('NONE', 'DEMO', 'LIVE'))"
+  );
+  addUserCol(
+    'registration_fee_amount_cents',
+    'INTEGER NOT NULL DEFAULT 100 CHECK (registration_fee_amount_cents > 0)'
+  );
+  addUserCol(
+    'registration_fee_currency',
+    "TEXT NOT NULL DEFAULT 'USD' CHECK (registration_fee_currency = 'USD')"
+  );
+  addUserCol('registration_fee_updated_at', 'TEXT');
+
+  if (
+    !indexes.has('idx_users_registration_fee') &&
+    userCols.has('role') &&
+    userCols.has('is_legacy_account')
+  ) {
+    db.run(`
+      CREATE INDEX idx_users_registration_fee
+        ON users(role, is_legacy_account, registration_fee_status, registration_fee_mode);
+    `);
+    changed = true;
+  }
+
+  if (!triggers.has('trg_users_reg_fee_insert')) {
+    db.run(`
+      CREATE TRIGGER trg_users_reg_fee_insert
+      BEFORE INSERT ON users
+      FOR EACH ROW
+      WHEN NOT (
+        (NEW.registration_fee_status = 'UNPAID' AND NEW.registration_fee_mode = 'NONE')
+        OR (NEW.registration_fee_status = 'DEMO_COMPLETED' AND NEW.registration_fee_mode = 'DEMO')
+        OR (NEW.registration_fee_status = 'PAID' AND NEW.registration_fee_mode = 'LIVE')
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'Invalid registration fee status/mode combination');
+      END;
+    `);
+    changed = true;
+  }
+
+  if (!triggers.has('trg_users_reg_fee_update')) {
+    db.run(`
+      CREATE TRIGGER trg_users_reg_fee_update
+      BEFORE UPDATE OF registration_fee_status, registration_fee_mode ON users
+      FOR EACH ROW
+      WHEN NOT (
+        (NEW.registration_fee_status = 'UNPAID' AND NEW.registration_fee_mode = 'NONE')
+        OR (NEW.registration_fee_status = 'DEMO_COMPLETED' AND NEW.registration_fee_mode = 'DEMO')
+        OR (NEW.registration_fee_status = 'PAID' AND NEW.registration_fee_mode = 'LIVE')
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'Invalid registration fee status/mode combination');
+      END;
+    `);
+    changed = true;
+  }
+
+  return changed;
+}
+
 function initializeSchemaAndSeed(db: Database): void {
   db.run(`
     PRAGMA foreign_keys = ON;
@@ -463,6 +569,15 @@ function initializeSchemaAndSeed(db: Database): void {
       phone_verified_at TEXT,
       is_legacy_account INTEGER NOT NULL DEFAULT 0,
       onboarding_status TEXT NOT NULL DEFAULT 'EMAIL_VERIFICATION_PENDING',
+      registration_fee_status TEXT NOT NULL DEFAULT 'UNPAID'
+        CHECK (registration_fee_status IN ('UNPAID', 'DEMO_COMPLETED', 'PAID')),
+      registration_fee_mode TEXT NOT NULL DEFAULT 'NONE'
+        CHECK (registration_fee_mode IN ('NONE', 'DEMO', 'LIVE')),
+      registration_fee_amount_cents INTEGER NOT NULL DEFAULT 100
+        CHECK (registration_fee_amount_cents > 0),
+      registration_fee_currency TEXT NOT NULL DEFAULT 'USD'
+        CHECK (registration_fee_currency = 'USD'),
+      registration_fee_updated_at TEXT,
       is_suspended INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,

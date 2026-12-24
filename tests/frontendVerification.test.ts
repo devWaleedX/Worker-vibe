@@ -162,7 +162,31 @@ async function runFrontendVerificationTests() {
     onboardingStatus: 'VERIFIED_PENDING_ONBOARDING' as const
   };
   assert.equal(isWorkerPhoneVerificationPending(phoneVerifiedUser), false);
-  assert.equal(getDefaultDashboardPath(phoneVerifiedUser), '/dashboard');
+  assert.equal(getDefaultDashboardPath(phoneVerifiedUser), '/registration-fee');
+  assert.equal(
+    getDefaultDashboardPath({
+      ...phoneVerifiedUser,
+      registrationFeeStatus: 'UNPAID' as const,
+      registrationFeeMode: 'NONE' as const
+    }),
+    '/registration-fee'
+  );
+  assert.equal(
+    getDefaultDashboardPath({
+      ...phoneVerifiedUser,
+      registrationFeeStatus: 'DEMO_COMPLETED' as const,
+      registrationFeeMode: 'DEMO' as const
+    }),
+    '/dashboard'
+  );
+  assert.equal(
+    getDefaultDashboardPath({
+      ...phoneVerifiedUser,
+      registrationFeeStatus: 'PAID' as const,
+      registrationFeeMode: 'LIVE' as const
+    }),
+    '/dashboard'
+  );
 
   const legacyWorker = {
     id: 'u3', email: 'l@b.c', fullName: 'L', role: 'USER' as const, country: 'JO',

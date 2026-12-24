@@ -23,7 +23,12 @@ import {
   getDeadlineInfo,
   syncDocumentMeta
 } from '../lib/api.ts';
-import { isWorkerPhoneVerificationPending, useAuth } from '../context/AuthContext.tsx';
+import {
+  isWorkerDemoOnboardingPending,
+  isWorkerPhoneVerificationPending,
+  isWorkerRegistrationFeePending,
+  useAuth
+} from '../context/AuthContext.tsx';
 import { useToast } from '../context/ToastContext.tsx';
 import { OpportunityCard } from '../components/OpportunityCard.tsx';
 
@@ -64,7 +69,14 @@ export function OpportunityDetailPage() {
   const { data: applicantProfileData } = useQuery({
     queryKey: ['applicant-profile-for-apply'],
     queryFn: () => apiFetch<{ profile: FullApplicantProfile }>('/applicant/profile'),
-    enabled: Boolean(user && user.role === 'USER' && !isWorkerPhoneVerificationPending(user) && applyModalOpen)
+    enabled: Boolean(
+      user &&
+        user.role === 'USER' &&
+        !isWorkerPhoneVerificationPending(user) &&
+        !isWorkerRegistrationFeePending(user) &&
+        !isWorkerDemoOnboardingPending(user) &&
+        applyModalOpen
+    )
   });
 
   useEffect(() => {
@@ -529,6 +541,18 @@ export function OpportunityDetailPage() {
                     if (isWorkerPhoneVerificationPending(user)) {
                       showToast('Verify your phone number before submitting applications.', 'info');
                       navigate('/verify-phone');
+                      return;
+                    }
+                    if (isWorkerRegistrationFeePending(user)) {
+                      showToast('Complete the one-time Worker registration fee before submitting applications.', 'info');
+                      navigate('/registration-fee');
+                      return;
+                    }
+                    if (isWorkerDemoOnboardingPending(user)) {
+                      showToast(
+                        'Demo fee completed (no real payment). Applications stay locked until Identity Verification and onboarding are completed.',
+                        'info'
+                      );
                       return;
                     }
                     setApplyModalOpen(true);

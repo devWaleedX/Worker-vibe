@@ -310,6 +310,38 @@ export type OnboardingStatus =
   | 'COMPLETED'
   | 'NOT_APPLICABLE';
 
+export type RegistrationFeeStatus = 'UNPAID' | 'DEMO_COMPLETED' | 'PAID';
+
+export type RegistrationFeeMode = 'NONE' | 'DEMO' | 'LIVE';
+
+export const REGISTRATION_FEE_AMOUNT_CENTS = 100 as const;
+
+export const REGISTRATION_FEE_CURRENCY = 'USD' as const;
+
+export type RegistrationFeeCurrency = typeof REGISTRATION_FEE_CURRENCY;
+
+/**
+ * Returns true only for a real, gateway-settled registration fee payment.
+ * DEMO_COMPLETED and DEMO mode are strictly never treated as PAID.
+ */
+export function isRegistrationFeePaid(
+  status: RegistrationFeeStatus | null | undefined,
+  mode: RegistrationFeeMode | null | undefined
+): boolean {
+  return status === 'PAID' && mode === 'LIVE';
+}
+
+/**
+ * Returns true for accounts exempt from the Worker registration fee:
+ * legacy Worker accounts and all non-Worker roles (Company, Admin, Super Admin).
+ */
+export function isRegistrationFeeExemptAccount(account: {
+  role: UserRole;
+  isLegacyAccount?: boolean;
+}): boolean {
+  return account.role !== 'USER' || Boolean(account.isLegacyAccount);
+}
+
 export interface AuthUser {
   id: string;
   email: string;
@@ -321,6 +353,11 @@ export interface AuthUser {
   phoneVerified?: boolean;
   isLegacyAccount?: boolean;
   onboardingStatus?: OnboardingStatus;
+  registrationFeeStatus?: RegistrationFeeStatus;
+  registrationFeeMode?: RegistrationFeeMode;
+  registrationFeeAmountCents?: number;
+  registrationFeeCurrency?: RegistrationFeeCurrency;
+  registrationFeeUpdatedAt?: string | null;
   companyId?: string | null;
   companySlug?: string | null;
 }

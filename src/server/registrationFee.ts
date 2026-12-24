@@ -1,0 +1,323 @@
+import type { Database } from 'sql.js';
+import { queryOne, runStmt, runTransaction } from './db.ts';
+import {
+  REGISTRATION_FEE_AMOUNT_CENTS,
+  REGISTRATION_FEE_CURRENCY,
+  isRegistrationFeeExemptAccount,
+  isRegistrationFeePaid,
+  type RegistrationFeeCurrency,
+  type RegistrationFeeMode,
+  type RegistrationFeeStatus,
+  type UserRole
+} from '../shared/types.ts';
+
+interface RegistrationFeeUserRow {
+  id: string;
+  role: UserRole;
+  is_legacy_account: number;
+  email_verified: number;
+  phone_verified: number;
+  is_suspended: number;
+  deleted_at: string | null;
+  registration_fee_status: RegistrationFeeStatus;
+  registration_fee_mode: RegistrationFeeMode;
+  registration_fee_amount_cents: number;
+  registration_fee_currency: RegistrationFeeCurrency;
+  registration_fee_updated_at: string | null;
+}
+
+export interface RegistrationFeeStatusData {
+  status: RegistrationFeeStatus;
+  mode: RegistrationFeeMode;
+  amountCents: number;
+  currency: RegistrationFeeCurrency;
+  updatedAt: string | null;
+  isPaid: boolean;
+  isExempt: boolean;
+  demoModeEnabled: boolean;
+}
+
+export type GetRegistrationFeeStatusResult =
+  | { ok: true; status: 200; data: RegistrationFeeStatusData }
+  | { ok: false; status: 401 | 403; code: string; error: string };
+
+export type ConfirmRegistrationFeeDemoResult =
+  | {
+      ok: true;
+      status: 200;
+      data: {
+        success: true;
+        demoMode: true;
+        realPaymentProcessed: false;
+        isPaid: false;
+        status: 'DEMO_COMPLETED';
+        mode: 'DEMO';
+        amountCents: typeof REGISTRATION_FEE_AMOUNT_CENTS;
+        currency: typeof REGISTRATION_FEE_CURRENCY;
+        updatedAt: string;
+        message: string;
+      };
+    }
+  | {
+      ok: false;
+      status: 401 | 403 | 409;
+      code: string;
+      error: string;
+      alreadyCompleted?: boolean;
+      demoMode?: boolean;
+      realPaymentProcessed?: false;
+      isPaid?: boolean;
+      feeStatus?: RegistrationFeeStatus;
+      mode?: RegistrationFeeMode;
+      amountCents?: number;
+      currency?: RegistrationFeeCurrency;
+      updatedAt?: string | null;
+    };
+
+/**
+ * Returns true only when the server-side REGISTRATION_FEE_DEMO_MODE env flag
+ * is explicitly set to "true". Defaults to disabled.
+ */
+export function isRegistrationFeeDemoModeEnabled(): boolean {
+  return process.env.REGISTRATION_FEE_DEMO_MODE?.trim() === 'true';
+}
+
+function fetchFeeUserRow(db: Database, userId: string): RegistrationFeeUserRow | null {
+  return queryOne<RegistrationFeeUserRow>(
+    db,
+    `SELECT id, role, is_legacy_account, email_verified, phone_verified,
+            is_suspended, deleted_at,
+            registration_fee_status, registration_fee_mode,
+            registration_fee_amount_cents, registration_fee_currency,
+            registration_fee_updated_at
+     FROM users
+     WHERE id = ?`,
+    [userId]
+  );
+}
+
+/**
+ * Returns non-sensitive registration fee status metadata for an authenticated Worker.
+ */
+export function getRegistrationFeeStatus(
+  db: Database,
+  userId: string
+): GetRegistrationFeeStatusResult {
+  const row = fetchFeeUserRow(db, userId);
+  if (!row || row.deleted_at || Boolean(row.is_suspended)) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'AUTH_REQUIRED',
+      error: 'Authentication required.'
+    };
+  }
+  if (row.role !== 'USER') {
+    return {
+      ok: false,
+      status: 403,
+      code: 'WORKER_ONLY',
+      error: 'Registration fee status is available only for Worker accounts.'
+    };
+  }
+
+  const feeStatus = row.registration_fee_status;
+  const feeMode = row.registration_fee_mode;
+
+  return {
+    ok: true,
+    status: 200,
+    data: {
+      status: feeStatus,
+      mode: feeMode,
+      amountCents: Number(row.registration_fee_amount_cents),
+      currency: row.registration_fee_currency,
+      updatedAt: row.registration_fee_updated_at ? String(row.registration_fee_updated_at) : null,
+      isPaid: isRegistrationFeePaid(feeStatus, feeMode),
+      isExempt: isRegistrationFeeExemptAccount({
+        role: row.role,
+        isLegacyAccount: Boolean(row.is_legacy_account)
+      }),
+      demoModeEnabled: isRegistrationFeeDemoModeEnabled()
+    }
+  };
+}
+
+/**
+ * Records a DEMO-only $1 USD registration fee confirmation for an eligible,
+ * email-verified and phone-verified non-legacy Worker inside a transaction.
+ *
+ * Strictly never processes real payments and never sets status to PAID or mode to LIVE.
+ */
+export function confirmRegistrationFeeDemo(
+  db: Database,
+  userId: string,
+  now: Date = new Date()
+): ConfirmRegistrationFeeDemoResult {
+  if (!isRegistrationFeeDemoModeEnabled()) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'DEMO_MODE_DISABLED',
+      error: 'Demo registration fee confirmation is currently disabled.'
+    };
+  }
+
+  const nowIso = now.toISOString();
+
+  return runTransaction<ConfirmRegistrationFeeDemoResult>(db, () => {
+    const row = fetchFeeUserRow(db, userId);
+    if (!row || row.deleted_at || Boolean(row.is_suspended)) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'AUTH_REQUIRED',
+        error: 'Authentication required.'
+      };
+    }
+
+    if (row.role !== 'USER') {
+      return {
+        ok: false,
+        status: 403,
+        code: 'WORKER_ONLY',
+        error: 'Demo registration fee confirmation is restricted to Worker accounts.'
+      };
+    }
+
+    if (
+      isRegistrationFeeExemptAccount({
+        role: row.role,
+        isLegacyAccount: Boolean(row.is_legacy_account)
+      })
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'REGISTRATION_FEE_EXEMPT',
+        error: 'Legacy Worker accounts are exempt from the registration fee.'
+      };
+    }
+
+    if (!Boolean(row.email_verified)) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'EMAIL_VERIFICATION_REQUIRED',
+        error: 'Verify your email address before confirming the registration fee.'
+      };
+    }
+
+    if (!Boolean(row.phone_verified)) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'PHONE_VERIFICATION_REQUIRED',
+        error: 'Verify your phone number before confirming the registration fee.'
+      };
+    }
+
+    const currentStatus = row.registration_fee_status;
+    const currentMode = row.registration_fee_mode;
+
+    if (currentStatus === 'PAID' && currentMode === 'LIVE') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'ALREADY_PAID',
+        demoMode: false,
+        realPaymentProcessed: false,
+        isPaid: true,
+        feeStatus: currentStatus,
+        mode: currentMode,
+        amountCents: Number(row.registration_fee_amount_cents),
+        currency: row.registration_fee_currency,
+        updatedAt: row.registration_fee_updated_at
+          ? String(row.registration_fee_updated_at)
+          : null,
+        error: 'The registration fee has already been paid.'
+      };
+    }
+
+    if (currentStatus === 'DEMO_COMPLETED' && currentMode === 'DEMO') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'ALREADY_DEMO_COMPLETED',
+        alreadyCompleted: true,
+        demoMode: true,
+        realPaymentProcessed: false,
+        isPaid: isRegistrationFeePaid(currentStatus, currentMode),
+        feeStatus: currentStatus,
+        mode: currentMode,
+        amountCents: Number(row.registration_fee_amount_cents),
+        currency: row.registration_fee_currency,
+        updatedAt: row.registration_fee_updated_at
+          ? String(row.registration_fee_updated_at)
+          : null,
+        error:
+          'Demo registration fee confirmation was already completed. This is DEMO mode and no real payment was made.'
+      };
+    }
+
+    if (currentStatus !== 'UNPAID' || currentMode !== 'NONE') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'INVALID_FEE_STATE',
+        realPaymentProcessed: false,
+        isPaid: false,
+        error: 'Registration fee cannot be confirmed from the current account state.'
+      };
+    }
+
+    runStmt(
+      db,
+      `UPDATE users
+       SET registration_fee_status = 'DEMO_COMPLETED',
+           registration_fee_mode = 'DEMO',
+           registration_fee_amount_cents = ?,
+           registration_fee_currency = ?,
+           registration_fee_updated_at = ?
+       WHERE id = ?
+         AND role = 'USER'
+         AND is_legacy_account = 0
+         AND email_verified = 1
+         AND phone_verified = 1
+         AND is_suspended = 0
+         AND deleted_at IS NULL
+         AND registration_fee_status = 'UNPAID'
+         AND registration_fee_mode = 'NONE'`,
+      [REGISTRATION_FEE_AMOUNT_CENTS, REGISTRATION_FEE_CURRENCY, nowIso, row.id]
+    );
+
+    if (db.getRowsModified() !== 1) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'FEE_STATE_CHANGED',
+        realPaymentProcessed: false,
+        isPaid: false,
+        error: 'Registration fee state changed before confirmation completed. Please refresh.'
+      };
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        success: true,
+        demoMode: true,
+        realPaymentProcessed: false,
+        isPaid: false,
+        status: 'DEMO_COMPLETED',
+        mode: 'DEMO',
+        amountCents: REGISTRATION_FEE_AMOUNT_CENTS,
+        currency: REGISTRATION_FEE_CURRENCY,
+        updatedAt: nowIso,
+        message:
+          'DEMO mode confirmation recorded for the $1 USD registration fee. No real payment was made.'
+      }
+    };
+  });
+}

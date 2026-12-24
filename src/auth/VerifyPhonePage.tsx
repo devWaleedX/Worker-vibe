@@ -243,8 +243,8 @@ export function VerifyPhonePage() {
       } else if (apiErr?.code === 'ALREADY_VERIFIED') {
         verificationCompletedRef.current = true;
         if (user) {
-          await refreshUser();
-          navigate('/dashboard', { replace: true });
+          const refreshedUser = await refreshUser();
+          navigate(getDefaultDashboardPath(refreshedUser), { replace: true });
         } else {
           setVerificationComplete(true);
         }
@@ -299,8 +299,8 @@ export function VerifyPhonePage() {
       showToast('Phone number verified successfully.', 'success');
 
       if (res.sessionTransition === 'AUTHENTICATED') {
-        await refreshUser();
-        navigate('/dashboard', { replace: true });
+        const refreshedUser = await refreshUser();
+        navigate(getDefaultDashboardPath(refreshedUser), { replace: true });
         return;
       }
 
@@ -334,8 +334,8 @@ export function VerifyPhonePage() {
       } else if (apiErr?.code === 'ALREADY_VERIFIED') {
         verificationCompletedRef.current = true;
         if (user) {
-          await refreshUser();
-          navigate('/dashboard', { replace: true });
+          const refreshedUser = await refreshUser();
+          navigate(getDefaultDashboardPath(refreshedUser), { replace: true });
         } else {
           setVerificationComplete(true);
         }

@@ -530,12 +530,62 @@ async function runRegistrationAccessTests() {
     assert.equal(verifyPhoneRes.json.verified, true);
     assert.equal(verifyPhoneRes.json.onboardingStatus, 'VERIFIED_PENDING_ONBOARDING');
 
-    // Normal Worker access is immediately restored using the same session cookie
+    // Authoritative fee fields are exposed; UNPAID new Worker must complete the fee before dashboard/apply/proposals.
     const meAfterPhone = await getJson('/api/auth/me', { Cookie: verifiedSessionCookie });
     assert.equal(meAfterPhone.status, 200);
     const meUser = meAfterPhone.json.user as Record<string, unknown>;
     assert.equal(meUser.phoneVerified, true);
     assert.equal(meUser.onboardingStatus, 'VERIFIED_PENDING_ONBOARDING');
+    assert.equal(meUser.registrationFeeStatus, 'UNPAID');
+    assert.equal(meUser.registrationFeeMode, 'NONE');
+
+    const feeStatusUnpaid = await getJson('/api/auth/registration-fee/status', {
+      Cookie: verifiedSessionCookie
+    });
+    assert.equal(feeStatusUnpaid.status, 200);
+    assert.equal(feeStatusUnpaid.json.status, 'UNPAID');
+
+    const overviewUnpaid = await getJson('/api/applicant/overview', {
+      Cookie: verifiedSessionCookie
+    });
+    assert.equal(overviewUnpaid.status, 403);
+    assert.equal(overviewUnpaid.json.code, 'REGISTRATION_FEE_REQUIRED');
+
+    const notifUnpaid = await getJson('/api/notifications', {
+      Cookie: verifiedSessionCookie
+    });
+    assert.equal(notifUnpaid.status, 403);
+    assert.equal(notifUnpaid.json.code, 'REGISTRATION_FEE_REQUIRED');
+
+    const applyUnpaid = await postJson(
+      `/api/opportunities/${internalOpp.id}/apply`,
+      { coverLetter: 'Excited to apply for this international role with strong background.' },
+      { Cookie: verifiedSessionCookie }
+    );
+    assert.equal(applyUnpaid.status, 403);
+    assert.equal(applyUnpaid.json.code, 'REGISTRATION_FEE_REQUIRED');
+
+    const proposalUnpaid = await postJson(
+      '/api/paid-projects/proj_step4_test/proposals',
+      {
+        coverLetter: 'I can deliver this API audit thoroughly with clear documentation and tests.',
+        bidAmount: 1000,
+        deliveryDays: 7
+      },
+      { Cookie: verifiedSessionCookie }
+    );
+    assert.equal(proposalUnpaid.status, 403);
+    assert.equal(proposalUnpaid.json.code, 'REGISTRATION_FEE_REQUIRED');
+
+    // Once real PAID/LIVE status is present, full Worker access is restored
+    db.run(
+      `UPDATE users
+       SET registration_fee_status = 'PAID',
+           registration_fee_mode = 'LIVE',
+           registration_fee_updated_at = ?
+       WHERE id = ?`,
+      [new Date().toISOString(), String(meUser.id)]
+    );
 
     const overviewVerified = await getJson('/api/applicant/overview', {
       Cookie: verifiedSessionCookie

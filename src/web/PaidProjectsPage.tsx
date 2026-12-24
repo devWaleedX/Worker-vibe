@@ -15,7 +15,12 @@ import {
   ShieldCheck,
   Sparkles
 } from 'lucide-react';
-import { isWorkerPhoneVerificationPending, useAuth } from '../context/AuthContext.tsx';
+import {
+  isWorkerDemoOnboardingPending,
+  isWorkerPhoneVerificationPending,
+  isWorkerRegistrationFeePending,
+  useAuth
+} from '../context/AuthContext.tsx';
 import { useToast } from '../context/ToastContext.tsx';
 import { ApiError, apiFetch, syncDocumentMeta } from '../lib/api.ts';
 import type { PaidProjectRecord } from '../shared/types.ts';
@@ -393,6 +398,18 @@ export function PaidProjectDetailPage() {
     if (isWorkerPhoneVerificationPending(user)) {
       showToast('Verify your phone number before sending project proposals.', 'info');
       navigate('/verify-phone');
+      return;
+    }
+    if (isWorkerRegistrationFeePending(user)) {
+      showToast('Complete the one-time Worker registration fee before sending project proposals.', 'info');
+      navigate('/registration-fee');
+      return;
+    }
+    if (isWorkerDemoOnboardingPending(user)) {
+      showToast(
+        'Demo fee completed (no real payment). Proposals stay locked until Identity Verification and onboarding are completed.',
+        'info'
+      );
       return;
     }
     setSubmitting(true);

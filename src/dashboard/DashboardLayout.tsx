@@ -20,7 +20,12 @@ import {
   X,
   ArrowUpRight
 } from 'lucide-react';
-import { isWorkerPhoneVerificationPending, useAuth } from '../context/AuthContext.tsx';
+import {
+  isWorkerDemoOnboardingPending,
+  isWorkerPhoneVerificationPending,
+  isWorkerRegistrationFeePending,
+  useAuth
+} from '../context/AuthContext.tsx';
 import { apiFetch } from '../lib/api.ts';
 import type { NotificationRecord, UserRole } from '../shared/types.ts';
 
@@ -44,10 +49,15 @@ export function DashboardLayout({
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
 
+  const isFeeRestricted =
+    isWorkerPhoneVerificationPending(user) ||
+    isWorkerRegistrationFeePending(user) ||
+    isWorkerDemoOnboardingPending(user);
+
   const { data: notifData } = useQuery({
     queryKey: ['user-notifications', user?.id],
     queryFn: () => apiFetch<{ notifications: NotificationRecord[] }>('/notifications'),
-    enabled: Boolean(user && !isWorkerPhoneVerificationPending(user))
+    enabled: Boolean(user && !isFeeRestricted)
   });
 
   if (isLoading) {
@@ -68,6 +78,55 @@ export function DashboardLayout({
 
   if (isWorkerPhoneVerificationPending(user)) {
     return <Navigate to="/verify-phone" replace />;
+  }
+
+  if (isWorkerRegistrationFeePending(user)) {
+    return <Navigate to="/registration-fee" replace />;
+  }
+
+  if (isWorkerDemoOnboardingPending(user)) {
+    const handleRestrictedLogout = async () => {
+      await logout();
+      navigate('/auth?mode=login', { replace: true });
+    };
+    return (
+      <main className="min-h-screen bg-[#F5F7FA] flex items-center justify-center px-4 py-10">
+        <div className="w-full max-w-lg rounded-2xl border border-[#E5E7EB] bg-white p-8 shadow-sm">
+          <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-amber-50 text-amber-700 mb-5">
+            <ShieldCheck className="h-6 w-6" />
+          </div>
+          <p className="text-xs font-semibold text-amber-800 mb-1.5">
+            Onboarding Pending · Demo Mode
+          </p>
+          <h1 className="font-display text-2xl font-extrabold tracking-tight text-[#111827]">
+            Dashboard Access Restricted
+          </h1>
+          <p className="mt-2.5 text-sm leading-6 text-[#475569]">
+            Demo registration fee step completed. No real payment was made.
+          </p>
+          <p className="mt-3 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs leading-5 text-amber-950">
+            Your Worker dashboard, applications, proposals, and notifications remain restricted
+            until Identity Verification and Professional Onboarding are implemented and completed.
+          </p>
+          <div className="mt-6 flex flex-col gap-3 sm:flex-row">
+            <Link
+              to="/"
+              className="inline-flex min-h-[44px] flex-1 items-center justify-center rounded-xl bg-slate-950 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-800"
+            >
+              Return to Website
+            </Link>
+            <button
+              type="button"
+              onClick={handleRestrictedLogout}
+              className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-[#E5E7EB] bg-white px-5 py-2.5 text-sm font-semibold text-[#334155] transition hover:bg-slate-50"
+            >
+              <LogOut className="h-4 w-4" />
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </main>
+    );
   }
 
   if (!allowedRoles.includes(user.role)) {

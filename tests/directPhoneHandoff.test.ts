@@ -530,7 +530,7 @@ async function runDirectPhoneHandoffTests() {
       assert.equal(replayRes.status, 401, `Replayed handoff cookie must fail on ${method} ${route}`);
     }
 
-    // Normal password login afterward succeeds and grants dashboard access with VERIFIED_PENDING_ONBOARDING.
+    // Normal password login afterward succeeds with VERIFIED_PENDING_ONBOARDING and UNPAID registration fee.
     const normalLogin = await requestJson('POST', '/api/auth/login', {
       email: 'handoff.worker@example.test',
       password: workerAPassword
@@ -538,14 +538,22 @@ async function runDirectPhoneHandoffTests() {
     assert.equal(normalLogin.status, 200);
     const normalCookie = getCookiePair(normalLogin.setCookies, 'goh_session')!;
     assert.ok(normalCookie);
-    assert.equal(
-      (normalLogin.json.user as Record<string, unknown>).onboardingStatus,
-      'VERIFIED_PENDING_ONBOARDING'
-    );
-    assert.equal(
-      (await requestJson('GET', '/api/applicant/overview', undefined, { Cookie: normalCookie })).status,
-      200
-    );
+    const normalUser = normalLogin.json.user as Record<string, unknown>;
+    assert.equal(normalUser.onboardingStatus, 'VERIFIED_PENDING_ONBOARDING');
+    assert.equal(normalUser.registrationFeeStatus, 'UNPAID');
+    assert.equal(normalUser.registrationFeeMode, 'NONE');
+
+    const feeStatusRes = await requestJson('GET', '/api/auth/registration-fee/status', undefined, {
+      Cookie: normalCookie
+    });
+    assert.equal(feeStatusRes.status, 200);
+    assert.equal(feeStatusRes.json.status, 'UNPAID');
+
+    const blockedOverview = await requestJson('GET', '/api/applicant/overview', undefined, {
+      Cookie: normalCookie
+    });
+    assert.equal(blockedOverview.status, 403);
+    assert.equal(blockedOverview.json.code, 'REGISTRATION_FEE_REQUIRED');
 
     // -------------------------------------------------------------------------
     // 4. Logout revocation & login cookie cleanup (Worker B)

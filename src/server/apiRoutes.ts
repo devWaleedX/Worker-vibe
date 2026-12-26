@@ -1680,7 +1680,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
       res.setHeader('Cache-Control', 'no-store');
       try {
         const db = await getDb();
-        const result = getWorkerIdentityHistory(db, req.user!.id);
+        const result = getWorkerIdentityHistory(db, req.user!.id, identityDeps);
         if (!result.ok) {
           res.status(result.status).json({ code: result.code, error: result.error });
           return;
@@ -1701,7 +1701,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
       res.setHeader('Cache-Control', 'no-store');
       try {
         const db = await getDb();
-        const elig = checkIdentityVerificationEligibility(db, req.user!.id);
+        const elig = checkIdentityVerificationEligibility(db, req.user!.id, identityDeps);
         if (!elig.ok) {
           res.status(elig.status).json({ code: elig.code, error: elig.error });
           return;
@@ -1779,7 +1779,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
       res.setHeader('Cache-Control', 'no-store');
       try {
         const db = await getDb();
-        const elig = checkIdentityVerificationEligibility(db, req.user!.id);
+        const elig = checkIdentityVerificationEligibility(db, req.user!.id, identityDeps);
         if (!elig.ok) {
           res.status(elig.status).json({ code: elig.code, error: elig.error });
           return;
@@ -1922,7 +1922,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
       res.setHeader('Cache-Control', 'no-store');
       try {
         const db = await getDb();
-        const elig = checkIdentityVerificationEligibility(db, req.user!.id);
+        const elig = checkIdentityVerificationEligibility(db, req.user!.id, identityDeps);
         if (!elig.ok) {
           res.status(elig.status).json({ code: elig.code, error: elig.error });
           return;

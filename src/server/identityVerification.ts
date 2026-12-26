@@ -158,6 +158,7 @@ export interface IdentityVerificationDeps {
   hmacSecret?: string;
   ocrExtractor?: LocalOcrExtractor;
   externalProvider?: ExternalIdentityVerificationProvider | null;
+  env?: Readonly<Record<string, string | undefined>>;
   now?: () => Date;
 }
 
@@ -241,6 +242,7 @@ export interface IdentityStatusPayload {
   requiredDocuments: IdentityDocumentRequirementView[];
   deadline: OnboardingDeadlineInfo;
   paidProviders: PaidProviderStatuses;
+  devTestingAccess?: boolean;
 }
 
 // =============================================================================
@@ -264,19 +266,32 @@ interface IdentityUserRow {
 }
 
 export type EligibilityResult =
-  | { ok: true; user: IdentityUserRow }
+  | { ok: true; user: IdentityUserRow; devTestingAccess?: boolean }
   | { ok: false; status: 401 | 403; code: string; error: string };
+
+/**
+ * Development-only identity testing helper.
+ * Strictly returns true ONLY when NODE_ENV === 'development'.
+ * Production (and test/staging/unset) always require genuine PAID + LIVE.
+ */
+export function isDevIdentityTestingAllowed(
+  env: Readonly<Record<string, string | undefined>> = process.env
+): boolean {
+  return env.NODE_ENV === 'development';
+}
 
 /**
  * Strictly requires:
  * - Active, non-suspended, non-deleted authenticated Worker (role = 'USER')
  * - Non-legacy Worker account
  * - Verified email AND verified phone
- * - Real PAID/LIVE registration fee (DEMO_COMPLETED / DEMO strictly rejected)
+ * - Real PAID/LIVE registration fee (DEMO_COMPLETED / DEMO strictly rejected
+ *   except when NODE_ENV === 'development' for local identity/OCR testing)
  */
 export function checkIdentityVerificationEligibility(
   db: Database,
-  userId: string
+  userId: string,
+  deps?: IdentityVerificationDeps
 ): EligibilityResult {
   const row = queryOne<IdentityUserRow>(
     db,
@@ -336,6 +351,13 @@ export function checkIdentityVerificationEligibility(
   }
 
   if (!isRegistrationFeePaid(row.registration_fee_status, row.registration_fee_mode)) {
+    const isDemoCompleted =
+      row.registration_fee_status === 'DEMO_COMPLETED' &&
+      row.registration_fee_mode === 'DEMO';
+    const env = deps?.env ?? process.env;
+    if (isDemoCompleted && isDevIdentityTestingAllowed(env)) {
+      return { ok: true, user: row, devTestingAccess: true };
+    }
     const isDemo =
       row.registration_fee_status === 'DEMO_COMPLETED' ||
       row.registration_fee_mode === 'DEMO';
@@ -349,7 +371,7 @@ export function checkIdentityVerificationEligibility(
     };
   }
 
-  return { ok: true, user: row };
+  return { ok: true, user: row, devTestingAccess: false };
 }
 
 function checkOnboardingDeadlineForIdentityWrite(
@@ -692,7 +714,7 @@ export function getWorkerIdentityStatus(
   userId: string,
   deps?: IdentityVerificationDeps
 ): IdentityApiResult<IdentityStatusPayload> {
-  const elig = checkIdentityVerificationEligibility(db, userId);
+  const elig = checkIdentityVerificationEligibility(db, userId, deps);
   if (!elig.ok) {
     return { ok: false, status: elig.status, code: elig.code, error: elig.error };
   }
@@ -764,20 +786,22 @@ export function getWorkerIdentityStatus(
         onboardingCompletedAt: elig.user.onboarding_completed_at,
         now: getNow(deps)
       }),
-      paidProviders: getInactivePaidProviderStatuses()
+      paidProviders: getInactivePaidProviderStatuses(),
+      ...(elig.devTestingAccess ? { devTestingAccess: true } : {})
     }
   };
 }
 
 export function getWorkerIdentityHistory(
   db: Database,
-  userId: string
+  userId: string,
+  deps?: IdentityVerificationDeps
 ): IdentityApiResult<{
   status: IdentityVerificationStatus;
   history: IdentitySubmissionHistoryEntry[];
   resubmission: IdentityResubmissionInfo;
 }> {
-  const elig = checkIdentityVerificationEligibility(db, userId);
+  const elig = checkIdentityVerificationEligibility(db, userId, deps);
   if (!elig.ok) {
     return { ok: false, status: elig.status, code: elig.code, error: elig.error };
   }
@@ -827,7 +851,7 @@ export function upsertWorkerIdentityDraft(
   requiredDocuments: IdentityDocumentRequirementView;
   resubmission: IdentityResubmissionInfo;
 }> {
-  const elig = checkIdentityVerificationEligibility(db, userId);
+  const elig = checkIdentityVerificationEligibility(db, userId, deps);
   if (!elig.ok) {
     return { ok: false, status: elig.status, code: elig.code, error: elig.error };
   }
@@ -1026,7 +1050,7 @@ export async function uploadWorkerIdentityDocument(params: {
   file: IdentityImageValidationInput;
   deps?: IdentityVerificationDeps;
 }): Promise<IdentityApiResult<{ document: PublicIdentityDocumentSummary }>> {
-  const elig = checkIdentityVerificationEligibility(params.db, params.userId);
+  const elig = checkIdentityVerificationEligibility(params.db, params.userId, params.deps);
   if (!elig.ok) {
     return { ok: false, status: elig.status, code: elig.code, error: elig.error };
   }
@@ -1217,7 +1241,7 @@ export async function deleteWorkerIdentityDocument(
   documentId: string,
   deps?: IdentityVerificationDeps
 ): Promise<IdentityApiResult<{ deleted: true; documentId: string }>> {
-  const elig = checkIdentityVerificationEligibility(db, userId);
+  const elig = checkIdentityVerificationEligibility(db, userId, deps);
   if (!elig.ok) {
     return { ok: false, status: elig.status, code: elig.code, error: elig.error };
   }
@@ -1292,7 +1316,7 @@ export async function readWorkerOwnIdentityDocument(
   | { ok: true; mimeType: IdentityDocumentMimeType; buffer: Buffer }
   | { ok: false; status: 401 | 403 | 404 | 500 | 503; code: string; error: string }
 > {
-  const elig = checkIdentityVerificationEligibility(db, userId);
+  const elig = checkIdentityVerificationEligibility(db, userId, deps);
   if (!elig.ok) {
     return { ok: false, status: elig.status, code: elig.code, error: elig.error };
   }
@@ -1727,7 +1751,7 @@ export async function submitWorkerIdentityVerification(params: {
     paidProviders: PaidProviderStatuses;
   }>
 > {
-  const elig = checkIdentityVerificationEligibility(params.db, params.userId);
+  const elig = checkIdentityVerificationEligibility(params.db, params.userId, params.deps);
   if (!elig.ok) {
     return { ok: false, status: elig.status, code: elig.code, error: elig.error };
   }

@@ -210,7 +210,9 @@ export function IdentityVerificationPage() {
 
   useEffect(() => {
     if (authLoading) return;
-    if (!access.allowed) {
+    const allowDevServerCheck =
+      import.meta.env.DEV && access.denialCode === 'DEMO_FEE_NOT_PAID';
+    if (!access.allowed && !allowDevServerCheck) {
       setLoading(false);
       if (access.redirectTo) {
         setRedirectOverride(access.redirectTo);
@@ -808,7 +810,9 @@ export function IdentityVerificationPage() {
                 <div className="flex flex-wrap items-start justify-between gap-4">
                   <div>
                     <p className="text-xs font-semibold text-teal-800">
-                      Worker onboarding · Real payment verified
+                      {statusData?.devTestingAccess
+                        ? 'Local development testing mode · Demo fee (not genuinely paid)'
+                        : 'Worker onboarding · Real payment verified'}
                     </p>
                     <h1 className="mt-1 font-display text-2xl font-extrabold tracking-tight text-slate-950 sm:text-3xl text-balance">
                       Verify Your Identity
@@ -865,6 +869,21 @@ export function IdentityVerificationPage() {
                   })}
                 </ol>
               </header>
+
+              {statusData?.devTestingAccess && (
+                <div
+                  role="note"
+                  className="flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50/90 px-4 py-3 text-sm text-amber-950"
+                >
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                  <p className="leading-5">
+                    <span className="font-semibold">Development testing access active:</span> Your
+                    registration fee remains <span className="font-mono font-semibold">DEMO_COMPLETED</span>{' '}
+                    (not genuinely paid). This exception works strictly in local development for
+                    testing identity verification and local OCR.
+                  </p>
+                </div>
+              )}
 
               {/* Current Status Summary */}
               <div

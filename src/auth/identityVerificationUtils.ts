@@ -74,6 +74,7 @@ export interface IdentityStatusResponse {
   requiredDocuments: IdentityDocumentRequirementView[];
   deadline: OnboardingDeadlineInfo;
   paidProviders: PaidProviderStatuses;
+  devTestingAccess?: boolean;
 }
 
 export interface IdentityHistoryResponse {

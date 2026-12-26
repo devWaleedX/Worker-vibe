@@ -337,7 +337,11 @@ export function getDefaultDashboardPath(user: AuthUser | null): string {
   if (!user.emailVerified && !user.isLegacyAccount) return '/verify-email';
   if (isWorkerPhoneVerificationPending(user)) return '/verify-phone';
   if (isWorkerRegistrationFeePending(user)) return '/registration-fee';
-  if (isWorkerDemoOnboardingPending(user)) return '/dashboard';
+  if (isWorkerDemoOnboardingPending(user)) {
+    return user.devIdentityTestingAllowed === true
+      ? '/identity-verification'
+      : '/dashboard';
+  }
   if (isWorkerIdentityVerificationPending(user)) return '/identity-verification';
   if (isWorkerProfessionalOnboardingPending(user)) return '/onboarding';
   return '/dashboard';

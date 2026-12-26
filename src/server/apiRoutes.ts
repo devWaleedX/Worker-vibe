@@ -56,6 +56,7 @@ import {
   getRequiredDocumentCategories,
   getWorkerIdentityHistory,
   getWorkerIdentityStatus,
+  isDevIdentityTestingAllowed,
   parseIdentityMultipartRequest,
   readWorkerOwnIdentityDocument,
   submitWorkerIdentityVerification,
@@ -747,13 +748,23 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
     emailProvider: options.emailProvider
   };
   const phoneVerificationDeps = options.phoneVerificationDeps ?? {};
+  const identityDeps = options.identityVerificationDeps;
+  const attachDevIdentityTestingFlag = <T extends AuthUser>(user: T): T => {
+    const allowed =
+      isDevIdentityTestingAllowed(identityDeps?.env ?? process.env) &&
+      user.role === 'USER' &&
+      !Boolean(user.isLegacyAccount) &&
+      Boolean(user.emailVerified) &&
+      Boolean(user.phoneVerified);
+    return allowed ? { ...user, devIdentityTestingAllowed: true } : user;
+  };
 
   // ============================================================================
   // 1. AUTHENTICATION & SESSION MANAGEMENT
   // ============================================================================
   router.get('/auth/me', async (req, res) => {
     const user = await resolveAuthUser(req);
-    res.json({ user });
+    res.json({ user: user ? attachDevIdentityTestingFlag(user) : null });
   });
 
   router.post('/auth/register/applicant', rateLimit(15, 60_000), async (req, res) => {
@@ -1089,7 +1100,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
 
     res.json({
       token,
-      user: {
+      user: attachDevIdentityTestingFlag({
         id: String(row.id),
         email: String(row.email),
         fullName: String(row.full_name),
@@ -1130,7 +1141,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
           : null,
         companyId,
         companySlug
-      }
+      })
     });
   });
 
@@ -1561,7 +1572,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
       res.setHeader('Cache-Control', 'no-store');
       try {
         const db = await getDb();
-        const result = getRegistrationFeeStatus(db, req.user!.id);
+        const result = getRegistrationFeeStatus(db, req.user!.id, identityDeps?.env);
         if (!result.ok) {
           res.status(result.status).json({
             code: result.code,
@@ -1604,7 +1615,12 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
 
       try {
         const db = await getDb();
-        const result = confirmRegistrationFeeDemo(db, req.user!.id);
+        const result = confirmRegistrationFeeDemo(
+          db,
+          req.user!.id,
+          undefined,
+          identityDeps?.env
+        );
         if (!result.ok) {
           res.status(result.status).json({
             success: false,
@@ -1618,6 +1634,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
             amountCents: result.amountCents,
             currency: result.currency,
             updatedAt: result.updatedAt,
+            ...(result.devIdentityTestingAllowed ? { devIdentityTestingAllowed: true } : {}),
             error: result.error
           });
           return;
@@ -1634,7 +1651,6 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
   // Worker-only, email+phone verified, real PAID/LIVE registration fee required.
   // No Admin review UI, no frontend pages, no paid KYC API calls.
   // ============================================================================
-  const identityDeps = options.identityVerificationDeps;
   const ALLOWED_IDENTITY_META_KEYS = new Set([
     'documentType',
     'legalFullName',

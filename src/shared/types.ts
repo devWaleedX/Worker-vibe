@@ -547,6 +547,7 @@ export interface AuthUser {
   registrationFeePaidAt?: string | null;
   onboardingDeadlineAt?: string | null;
   onboardingCompletedAt?: string | null;
+  devIdentityTestingAllowed?: boolean;
   companyId?: string | null;
   companySlug?: string | null;
 }

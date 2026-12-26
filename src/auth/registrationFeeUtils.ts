@@ -24,6 +24,7 @@ export interface RegistrationFeeStatusResponse {
   isPaid: boolean;
   isExempt: boolean;
   demoModeEnabled: boolean;
+  devIdentityTestingAllowed?: boolean;
 }
 
 export interface DemoConfirmResponse {
@@ -37,6 +38,7 @@ export interface DemoConfirmResponse {
   currency: RegistrationFeeCurrency;
   updatedAt: string;
   message: string;
+  devIdentityTestingAllowed?: boolean;
 }
 
 export type RegistrationFeeAccessDecision =
@@ -63,9 +65,32 @@ export function formatRegistrationFee(
 }
 
 /**
- * Returns the next route after demo confirmation only when that route is implemented.
+ * Returns /identity-verification after demo confirmation strictly when the backend
+ * confirms development-only identity testing access is allowed (and, when user info
+ * is supplied, the account is a non-legacy, email- and phone-verified Worker).
+ * Returns null in production so DEMO_COMPLETED remains restricted.
  */
-export function getPostDemoConfirmationRedirect(): string | null {
+export function getPostDemoConfirmationRedirect(options?: {
+  devIdentityTestingAllowed?: boolean;
+  user?: Pick<
+    AuthUser,
+    'role' | 'emailVerified' | 'phoneVerified' | 'isLegacyAccount'
+  > | null;
+}): string | null {
+  if (options?.devIdentityTestingAllowed === true) {
+    if (options.user !== undefined) {
+      if (
+        !options.user ||
+        options.user.role !== 'USER' ||
+        Boolean(options.user.isLegacyAccount) ||
+        !Boolean(options.user.emailVerified) ||
+        !Boolean(options.user.phoneVerified)
+      ) {
+        return null;
+      }
+    }
+    return '/identity-verification';
+  }
   return IDENTITY_VERIFICATION_ROUTE_EXISTS ? '/identity-verification' : null;
 }
 
@@ -233,6 +258,9 @@ export async function executeDemoFeeConfirmationFlow(
 
   try {
     const confirmation = await confirmDemo();
+    const devIdentityTestingAllowed =
+      confirmation.devIdentityTestingAllowed === true ||
+      freshStatus.devIdentityTestingAllowed === true;
     const updatedStatus: RegistrationFeeStatusResponse = {
       status: 'DEMO_COMPLETED',
       mode: 'DEMO',
@@ -241,7 +269,8 @@ export async function executeDemoFeeConfirmationFlow(
       updatedAt: confirmation.updatedAt,
       isPaid: false,
       isExempt: false,
-      demoModeEnabled: freshStatus.demoModeEnabled
+      demoModeEnabled: freshStatus.demoModeEnabled,
+      ...(devIdentityTestingAllowed ? { devIdentityTestingAllowed: true } : {})
     };
     return {
       outcome: 'CONFIRMED',
@@ -250,6 +279,9 @@ export async function executeDemoFeeConfirmationFlow(
     };
   } catch (err) {
     if (err instanceof ApiError && err.code === 'ALREADY_DEMO_COMPLETED') {
+      const devIdentityTestingAllowed =
+        err.data?.devIdentityTestingAllowed === true ||
+        freshStatus.devIdentityTestingAllowed === true;
       const safeStatus: RegistrationFeeStatusResponse = {
         status: 'DEMO_COMPLETED',
         mode: 'DEMO',
@@ -264,7 +296,8 @@ export async function executeDemoFeeConfirmationFlow(
             : freshStatus.updatedAt,
         isPaid: false,
         isExempt: false,
-        demoModeEnabled: freshStatus.demoModeEnabled
+        demoModeEnabled: freshStatus.demoModeEnabled,
+        ...(devIdentityTestingAllowed ? { devIdentityTestingAllowed: true } : {})
       };
       return { outcome: 'ALREADY_DEMO_COMPLETED', status: safeStatus };
     }

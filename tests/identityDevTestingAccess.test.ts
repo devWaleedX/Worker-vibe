@@ -584,6 +584,271 @@ async function runTests() {
     assert.match(pageSrc, /not genuinely paid/i);
     assert.match(pageSrc, /DEMO_COMPLETED/);
 
+    // 8. Post-demo confirmation redirect & devIdentityTestingAllowed contract
+    const prevDemoModeEnv = process.env.REGISTRATION_FEE_DEMO_MODE;
+    process.env.REGISTRATION_FEE_DEMO_MODE = 'true';
+    try {
+      const regFeeUtilsMod = await import('../src/auth/registrationFeeUtils.ts');
+      const authCtxMod = await import('../src/context/AuthContext.tsx');
+      const { ApiError } = await import('../src/lib/api.ts');
+
+      seedUser('dev-demo-confirm-worker', 'USER', { feeStatus: 'UNPAID', feeMode: 'NONE' });
+      seedUser('prod-demo-confirm-worker', 'USER', { feeStatus: 'UNPAID', feeMode: 'NONE' });
+
+      const devConfirmTok = makeToken('dev-demo-confirm-worker', 'USER');
+      const prodConfirmTok = makeToken('prod-demo-confirm-worker', 'USER');
+
+      // 8a. Dev + verified email & phone + UNPAID -> demo-confirm sets DEMO_COMPLETED/DEMO and signals devIdentityTestingAllowed
+      const devPreStatus = await httpRequest(devPort, {
+        method: 'GET',
+        path: '/api/auth/registration-fee/status',
+        token: devConfirmTok
+      });
+      assert.equal(devPreStatus.status, 200);
+      assert.equal(devPreStatus.json?.isPaid, false);
+      assert.equal(devPreStatus.json?.devIdentityTestingAllowed, true);
+
+      const devConfirmRes = await httpRequest(devPort, {
+        method: 'POST',
+        path: '/api/auth/registration-fee/demo-confirm',
+        token: devConfirmTok,
+        json: {}
+      });
+      assert.equal(devConfirmRes.status, 200, `Dev demo-confirm failed: ${JSON.stringify(devConfirmRes.json)}`);
+      assert.equal(devConfirmRes.json?.status, 'DEMO_COMPLETED');
+      assert.equal(devConfirmRes.json?.mode, 'DEMO');
+      assert.equal(devConfirmRes.json?.isPaid, false);
+      assert.equal(devConfirmRes.json?.realPaymentProcessed, false);
+      assert.equal(devConfirmRes.json?.devIdentityTestingAllowed, true);
+
+      // DB must remain DEMO_COMPLETED / DEMO with null paid_at and null deadline
+      const devDbRow = db.exec(
+        `SELECT registration_fee_status, registration_fee_mode, registration_fee_paid_at, onboarding_deadline_at
+         FROM users WHERE id = 'dev-demo-confirm-worker'`
+      );
+      assert.deepEqual(devDbRow[0].values[0], ['DEMO_COMPLETED', 'DEMO', null, null]);
+
+      // Repeat confirm returns 409 ALREADY_DEMO_COMPLETED with devIdentityTestingAllowed: true
+      const devRepeatRes = await httpRequest(devPort, {
+        method: 'POST',
+        path: '/api/auth/registration-fee/demo-confirm',
+        token: devConfirmTok,
+        json: {}
+      });
+      assert.equal(devRepeatRes.status, 409);
+      assert.equal(devRepeatRes.json?.code, 'ALREADY_DEMO_COMPLETED');
+      assert.equal(devRepeatRes.json?.isPaid, false);
+      assert.equal(devRepeatRes.json?.devIdentityTestingAllowed, true);
+
+      // GET /auth/me confirms devIdentityTestingAllowed: true for verified DEMO_COMPLETED Worker in dev
+      const devMeRes = await httpRequest(devPort, {
+        method: 'GET',
+        path: '/api/auth/me',
+        token: devConfirmTok
+      });
+      assert.equal(devMeRes.status, 200);
+      const devMeUser = devMeRes.json?.user as Record<string, unknown>;
+      assert.equal(devMeUser?.registrationFeeStatus, 'DEMO_COMPLETED');
+      assert.equal(devMeUser?.registrationFeeMode, 'DEMO');
+      assert.equal(devMeUser?.devIdentityTestingAllowed, true);
+
+      // Frontend redirect helpers route to /identity-verification ONLY when backend confirms dev access
+      const devDemoUser = {
+        id: 'dev-demo-confirm-worker',
+        email: 'dev@example.com',
+        fullName: 'Dev Worker',
+        role: 'USER' as const,
+        country: 'PK',
+        emailVerified: true,
+        phoneVerified: true,
+        isLegacyAccount: false,
+        registrationFeeStatus: 'DEMO_COMPLETED' as const,
+        registrationFeeMode: 'DEMO' as const,
+        devIdentityTestingAllowed: true
+      };
+      assert.equal(
+        regFeeUtilsMod.getPostDemoConfirmationRedirect({
+          devIdentityTestingAllowed: true,
+          user: devDemoUser
+        }),
+        '/identity-verification'
+      );
+      assert.equal(authCtxMod.isWorkerDemoOnboardingPending(devDemoUser), true);
+      assert.equal(authCtxMod.getDefaultDashboardPath(devDemoUser), '/identity-verification');
+
+      // executeDemoFeeConfirmationFlow propagates devIdentityTestingAllowed for CONFIRMED & ALREADY_DEMO_COMPLETED
+      const confirmedFlow = await regFeeUtilsMod.executeDemoFeeConfirmationFlow({
+        getStatus: async () => ({
+          status: 'UNPAID',
+          mode: 'NONE',
+          amountCents: 100,
+          currency: 'USD',
+          updatedAt: null,
+          isPaid: false,
+          isExempt: false,
+          demoModeEnabled: true,
+          devIdentityTestingAllowed: true
+        }),
+        confirmDemo: async () => ({
+          success: true,
+          demoMode: true,
+          realPaymentProcessed: false,
+          isPaid: false,
+          status: 'DEMO_COMPLETED',
+          mode: 'DEMO',
+          amountCents: 100,
+          currency: 'USD',
+          updatedAt: '2026-12-26T10:00:00.000Z',
+          message: 'Demo completed.',
+          devIdentityTestingAllowed: true
+        })
+      });
+      assert.equal(confirmedFlow.outcome, 'CONFIRMED');
+      if (confirmedFlow.outcome === 'CONFIRMED') {
+        assert.equal(confirmedFlow.status.devIdentityTestingAllowed, true);
+        assert.equal(confirmedFlow.status.isPaid, false);
+      }
+
+      const alreadyFlow = await regFeeUtilsMod.executeDemoFeeConfirmationFlow({
+        getStatus: async () => ({
+          status: 'UNPAID',
+          mode: 'NONE',
+          amountCents: 100,
+          currency: 'USD',
+          updatedAt: null,
+          isPaid: false,
+          isExempt: false,
+          demoModeEnabled: true
+        }),
+        confirmDemo: async () => {
+          throw new ApiError('Already completed', 409, {
+            code: 'ALREADY_DEMO_COMPLETED',
+            devIdentityTestingAllowed: true
+          });
+        }
+      });
+      assert.equal(alreadyFlow.outcome, 'ALREADY_DEMO_COMPLETED');
+      assert.equal(alreadyFlow.status.devIdentityTestingAllowed, true);
+
+      // 8b. Production + DEMO_COMPLETED never exposes devIdentityTestingAllowed & stays restricted
+      const prodConfirmRes = await httpRequest(prodPort, {
+        method: 'POST',
+        path: '/api/auth/registration-fee/demo-confirm',
+        token: prodConfirmTok,
+        json: {}
+      });
+      assert.equal(prodConfirmRes.status, 200);
+      assert.equal(prodConfirmRes.json?.status, 'DEMO_COMPLETED');
+      assert.equal(prodConfirmRes.json?.isPaid, false);
+      assert.equal(Boolean(prodConfirmRes.json?.devIdentityTestingAllowed), false);
+
+      const prodMeRes = await httpRequest(prodPort, {
+        method: 'GET',
+        path: '/api/auth/me',
+        token: prodConfirmTok
+      });
+      assert.equal(prodMeRes.status, 200);
+      const prodMeUser = prodMeRes.json?.user as Record<string, unknown>;
+      assert.equal(Boolean(prodMeUser?.devIdentityTestingAllowed), false);
+
+      const prodFeeStatus = await httpRequest(prodPort, {
+        method: 'GET',
+        path: '/api/auth/registration-fee/status',
+        token: prodConfirmTok
+      });
+      assert.equal(prodFeeStatus.status, 200);
+      assert.equal(Boolean(prodFeeStatus.json?.devIdentityTestingAllowed), false);
+
+      const prodDemoUser = { ...devDemoUser, devIdentityTestingAllowed: undefined };
+      assert.equal(regFeeUtilsMod.getPostDemoConfirmationRedirect(), null);
+      assert.equal(
+        regFeeUtilsMod.getPostDemoConfirmationRedirect({
+          devIdentityTestingAllowed: false,
+          user: prodDemoUser
+        }),
+        null
+      );
+      assert.equal(authCtxMod.isWorkerDemoOnboardingPending(prodDemoUser), true);
+      assert.equal(authCtxMod.getDefaultDashboardPath(prodDemoUser), '/dashboard');
+
+      // 8c. UNPAID accounts remain restricted even if devIdentityTestingAllowed is true
+      const unpaidUser = {
+        ...devDemoUser,
+        registrationFeeStatus: 'UNPAID' as const,
+        registrationFeeMode: 'NONE' as const
+      };
+      assert.equal(authCtxMod.getDefaultDashboardPath(unpaidUser), '/registration-fee');
+
+      // 8d. Unverified email or phone cannot get redirect or backend flag
+      for (const unverified of [
+        { ...devDemoUser, emailVerified: false },
+        { ...devDemoUser, phoneVerified: false },
+        { ...devDemoUser, isLegacyAccount: true }
+      ]) {
+        assert.equal(
+          regFeeUtilsMod.getPostDemoConfirmationRedirect({
+            devIdentityTestingAllowed: true,
+            user: unverified
+          }),
+          null
+        );
+      }
+      assert.equal(
+        authCtxMod.getDefaultDashboardPath({ ...devDemoUser, emailVerified: false }),
+        '/verify-email'
+      );
+      assert.equal(
+        authCtxMod.getDefaultDashboardPath({ ...devDemoUser, phoneVerified: false }),
+        '/verify-phone'
+      );
+
+      const noPhoneMe = await httpRequest(devPort, {
+        method: 'GET',
+        path: '/api/auth/me',
+        token: makeToken('demo-no-phone', 'USER')
+      });
+      assert.equal(noPhoneMe.status, 200);
+      assert.equal(Boolean((noPhoneMe.json?.user as Record<string, unknown>)?.devIdentityTestingAllowed), false);
+
+      const noPhoneFeeStatus = await httpRequest(devPort, {
+        method: 'GET',
+        path: '/api/auth/registration-fee/status',
+        token: makeToken('demo-no-phone', 'USER')
+      });
+      assert.equal(noPhoneFeeStatus.status, 200);
+      assert.equal(Boolean(noPhoneFeeStatus.json?.devIdentityTestingAllowed), false);
+
+      // 8e. Dashboard remains restricted via backend overview endpoint even for dev DEMO_COMPLETED
+      const devOverviewAfterConfirm = await httpRequest(devPort, {
+        method: 'GET',
+        path: '/api/applicant/overview',
+        token: devConfirmTok
+      });
+      assert.equal(devOverviewAfterConfirm.status, 403);
+      assert.equal(devOverviewAfterConfirm.json?.code, 'ONBOARDING_REQUIRED');
+      assert.equal(devOverviewAfterConfirm.json?.isPaid, false);
+
+      // 8f. Static check on RegistrationFeePage & DashboardLayout
+      const regFeePageSrc = fs.readFileSync(
+        path.join(origCwd, 'src', 'auth', 'RegistrationFeePage.tsx'),
+        'utf8'
+      );
+      assert.match(regFeePageSrc, /getPostDemoConfirmationRedirect\(/);
+      assert.match(regFeePageSrc, /devIdentityTestingAllowed/);
+      const dashboardLayoutSrc = fs.readFileSync(
+        path.join(origCwd, 'src', 'dashboard', 'DashboardLayout.tsx'),
+        'utf8'
+      );
+      assert.match(dashboardLayoutSrc, /Dashboard Access Restricted/);
+      assert.match(dashboardLayoutSrc, /user\.devIdentityTestingAllowed === true/);
+    } finally {
+      if (prevDemoModeEnv === undefined) {
+        delete process.env.REGISTRATION_FEE_DEMO_MODE;
+      } else {
+        process.env.REGISTRATION_FEE_DEMO_MODE = prevDemoModeEnv;
+      }
+    }
+
     console.log('ALL identityDevTestingAccess tests passed!');
   } finally {
     for (const s of servers) {

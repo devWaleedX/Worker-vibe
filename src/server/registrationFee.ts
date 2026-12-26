@@ -12,6 +12,7 @@ import {
   type RegistrationFeeStatus,
   type UserRole
 } from '../shared/types.ts';
+import { isDevIdentityTestingAllowed } from './identityVerification.ts';
 
 interface RegistrationFeeUserRow {
   id: string;
@@ -37,6 +38,7 @@ export interface RegistrationFeeStatusData {
   isPaid: boolean;
   isExempt: boolean;
   demoModeEnabled: boolean;
+  devIdentityTestingAllowed?: boolean;
 }
 
 export type GetRegistrationFeeStatusResult =
@@ -58,6 +60,7 @@ export type ConfirmRegistrationFeeDemoResult =
         currency: typeof REGISTRATION_FEE_CURRENCY;
         updatedAt: string;
         message: string;
+        devIdentityTestingAllowed?: boolean;
       };
     }
   | {
@@ -74,6 +77,7 @@ export type ConfirmRegistrationFeeDemoResult =
       amountCents?: number;
       currency?: RegistrationFeeCurrency;
       updatedAt?: string | null;
+      devIdentityTestingAllowed?: boolean;
     };
 
 /**
@@ -98,12 +102,31 @@ function fetchFeeUserRow(db: Database, userId: string): RegistrationFeeUserRow |
   );
 }
 
+function resolveDevIdentityTestingAllowedForRow(
+  row: Pick<
+    RegistrationFeeUserRow,
+    'role' | 'is_legacy_account' | 'email_verified' | 'phone_verified' | 'is_suspended' | 'deleted_at'
+  >,
+  env: Readonly<Record<string, string | undefined>> = process.env
+): boolean {
+  return (
+    isDevIdentityTestingAllowed(env) &&
+    !row.deleted_at &&
+    !Boolean(row.is_suspended) &&
+    row.role === 'USER' &&
+    !Boolean(row.is_legacy_account) &&
+    Boolean(row.email_verified) &&
+    Boolean(row.phone_verified)
+  );
+}
+
 /**
  * Returns non-sensitive registration fee status metadata for an authenticated Worker.
  */
 export function getRegistrationFeeStatus(
   db: Database,
-  userId: string
+  userId: string,
+  env: Readonly<Record<string, string | undefined>> = process.env
 ): GetRegistrationFeeStatusResult {
   const row = fetchFeeUserRow(db, userId);
   if (!row || row.deleted_at || Boolean(row.is_suspended)) {
@@ -125,6 +148,7 @@ export function getRegistrationFeeStatus(
 
   const feeStatus = row.registration_fee_status;
   const feeMode = row.registration_fee_mode;
+  const devIdentityTestingAllowed = resolveDevIdentityTestingAllowedForRow(row, env);
 
   return {
     ok: true,
@@ -140,7 +164,8 @@ export function getRegistrationFeeStatus(
         role: row.role,
         isLegacyAccount: Boolean(row.is_legacy_account)
       }),
-      demoModeEnabled: isRegistrationFeeDemoModeEnabled()
+      demoModeEnabled: isRegistrationFeeDemoModeEnabled(),
+      ...(devIdentityTestingAllowed ? { devIdentityTestingAllowed: true } : {})
     }
   };
 }
@@ -154,7 +179,8 @@ export function getRegistrationFeeStatus(
 export function confirmRegistrationFeeDemo(
   db: Database,
   userId: string,
-  now: Date = new Date()
+  now: Date = new Date(),
+  env: Readonly<Record<string, string | undefined>> = process.env
 ): ConfirmRegistrationFeeDemoResult {
   if (!isRegistrationFeeDemoModeEnabled()) {
     return {
@@ -242,6 +268,7 @@ export function confirmRegistrationFeeDemo(
     }
 
     if (currentStatus === 'DEMO_COMPLETED' && currentMode === 'DEMO') {
+      const devIdentityTestingAllowed = resolveDevIdentityTestingAllowedForRow(row, env);
       return {
         ok: false,
         status: 409,
@@ -257,6 +284,7 @@ export function confirmRegistrationFeeDemo(
         updatedAt: row.registration_fee_updated_at
           ? String(row.registration_fee_updated_at)
           : null,
+        ...(devIdentityTestingAllowed ? { devIdentityTestingAllowed: true } : {}),
         error:
           'Demo registration fee confirmation was already completed. This is DEMO mode and no real payment was made.'
       };
@@ -304,6 +332,8 @@ export function confirmRegistrationFeeDemo(
       };
     }
 
+    const devIdentityTestingAllowed = resolveDevIdentityTestingAllowedForRow(row, env);
+
     return {
       ok: true,
       status: 200,
@@ -318,7 +348,8 @@ export function confirmRegistrationFeeDemo(
         currency: REGISTRATION_FEE_CURRENCY,
         updatedAt: nowIso,
         message:
-          'DEMO mode confirmation recorded for the $1 USD registration fee. No real payment was made.'
+          'DEMO mode confirmation recorded for the $1 USD registration fee. No real payment was made.',
+        ...(devIdentityTestingAllowed ? { devIdentityTestingAllowed: true } : {})
       }
     };
   });

@@ -137,9 +137,14 @@ export function RegistrationFeePage() {
         const msg = 'Demo registration fee step completed. No real payment was made.';
         setBanner({ tone: 'success', text: msg });
         showToast(msg, 'success');
-        await refreshUser().catch(() => null);
+        const refreshedUser = await refreshUser().catch(() => null);
 
-        const nextRoute = getPostDemoConfirmationRedirect();
+        const nextRoute = getPostDemoConfirmationRedirect({
+          devIdentityTestingAllowed:
+            result.confirmation.devIdentityTestingAllowed === true ||
+            result.status.devIdentityTestingAllowed === true,
+          user: refreshedUser ?? user
+        });
         if (nextRoute) {
           navigate(nextRoute, { replace: true });
         }
@@ -147,7 +152,15 @@ export function RegistrationFeePage() {
       }
 
       if (result.outcome === 'ALREADY_DEMO_COMPLETED') {
-        await refreshUser().catch(() => null);
+        const refreshedUser = await refreshUser().catch(() => null);
+        const nextRoute = getPostDemoConfirmationRedirect({
+          devIdentityTestingAllowed: result.status.devIdentityTestingAllowed === true,
+          user: refreshedUser ?? user
+        });
+        if (nextRoute) {
+          navigate(nextRoute, { replace: true });
+          return;
+        }
         setBanner({
           tone: 'success',
           text: 'Demo registration fee step completed. No real payment was made.'
@@ -266,7 +279,10 @@ export function RegistrationFeePage() {
     feeStatus?.amountCents ?? 100,
     feeStatus?.currency ?? 'USD'
   );
-  const nextRoute = getPostDemoConfirmationRedirect();
+  const nextRoute = getPostDemoConfirmationRedirect({
+    devIdentityTestingAllowed: feeStatus?.devIdentityTestingAllowed === true,
+    user
+  });
 
   return (
     <main className="auth-page min-h-screen px-4 py-6 sm:px-6 lg:py-10">

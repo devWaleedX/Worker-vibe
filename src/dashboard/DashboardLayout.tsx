@@ -173,12 +173,21 @@ export function DashboardLayout({
             until Identity Verification and Professional Onboarding are implemented and completed.
           </p>
           <div className="mt-6 flex flex-col gap-3 sm:flex-row">
-            <Link
-              to="/"
-              className="inline-flex min-h-[44px] flex-1 items-center justify-center rounded-xl bg-slate-950 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-800"
-            >
-              Return to Website
-            </Link>
+            {user.devIdentityTestingAllowed === true ? (
+              <Link
+                to="/identity-verification"
+                className="inline-flex min-h-[44px] flex-1 items-center justify-center rounded-xl bg-slate-950 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-800 whitespace-nowrap"
+              >
+                Continue to Identity Verification
+              </Link>
+            ) : (
+              <Link
+                to="/"
+                className="inline-flex min-h-[44px] flex-1 items-center justify-center rounded-xl bg-slate-950 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-800"
+              >
+                Return to Website
+              </Link>
+            )}
             <button
               type="button"
               onClick={handleRestrictedLogout}

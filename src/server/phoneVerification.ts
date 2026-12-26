@@ -25,6 +25,59 @@ const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MIN_HMAC_SECRET_LENGTH = 32;
 const OTP_CODE_PATTERN = /^\d{6}$/;
+const POSITIVE_INT_PATTERN = /^\d+$/;
+const MAX_DEV_OTP_HOURLY_LIMIT = 100;
+
+export interface ResolvedPhoneOtpLimits {
+  userHourlyMax: number;
+  phoneHourlyMax: number;
+  userDailyMax: number;
+  phoneDailyMax: number;
+  isDevOverrideActive: boolean;
+}
+
+/**
+ * Resolves phone OTP rate limits.
+ * Production defaults (5/hour, 10/day per account and per phone number) are
+ * ALWAYS enforced unless NODE_ENV is strictly 'development' AND OTP_HOURLY_LIMIT
+ * is set to a valid positive integer (1..100).
+ */
+export function resolvePhoneOtpLimits(
+  env: Readonly<Record<string, string | undefined>> = process.env
+): ResolvedPhoneOtpLimits {
+  const defaults: ResolvedPhoneOtpLimits = {
+    userHourlyMax: PHONE_OTP_USER_HOURLY_MAX,
+    phoneHourlyMax: PHONE_OTP_PHONE_HOURLY_MAX,
+    userDailyMax: PHONE_OTP_USER_DAILY_MAX,
+    phoneDailyMax: PHONE_OTP_PHONE_DAILY_MAX,
+    isDevOverrideActive: false
+  };
+
+  if (env.NODE_ENV !== 'development') {
+    return defaults;
+  }
+
+  const rawLimit = (env.OTP_HOURLY_LIMIT ?? '').trim();
+  if (!rawLimit || !POSITIVE_INT_PATTERN.test(rawLimit)) {
+    return defaults;
+  }
+
+  const parsed = Number.parseInt(rawLimit, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    return defaults;
+  }
+
+  const hourlyMax = Math.min(parsed, MAX_DEV_OTP_HOURLY_LIMIT);
+  const dailyMax = Math.max(PHONE_OTP_USER_DAILY_MAX, hourlyMax * 2);
+
+  return {
+    userHourlyMax: hourlyMax,
+    phoneHourlyMax: hourlyMax,
+    userDailyMax: dailyMax,
+    phoneDailyMax: dailyMax,
+    isDevOverrideActive: true
+  };
+}
 
 export interface PhoneVerificationDeps {
   smsOptions?: SmsServiceOptions;
@@ -415,6 +468,9 @@ export function getPhoneVerificationStatus(
     }
   }
 
+  const env = getEnv(deps);
+  const limits = resolvePhoneOtpLimits(env);
+
   return {
     ok: true,
     status: 200,
@@ -431,9 +487,9 @@ export function getPhoneVerificationStatus(
       remainingAttempts,
       maxAttempts: PHONE_OTP_MAX_ATTEMPTS,
       resendCooldownSeconds: phoneVerified ? 0 : getCooldownSecondsRemaining(db, user.id, nowMs),
-      hourlyRemaining: Math.max(0, PHONE_OTP_USER_HOURLY_MAX - userHourlyUsed),
-      dailyRemaining: Math.max(0, PHONE_OTP_USER_DAILY_MAX - userDailyUsed),
-      smsConfigured: isTextBeeSmsConfigured(getEnv(deps)),
+      hourlyRemaining: Math.max(0, limits.userHourlyMax - userHourlyUsed),
+      dailyRemaining: Math.max(0, limits.userDailyMax - userDailyUsed),
+      smsConfigured: isTextBeeSmsConfigured(env),
       suggestedPhone
     }
   };
@@ -478,6 +534,7 @@ async function issueAndDeliverPhoneOtp(
   const expiresAtIso = new Date(nowMs + PHONE_OTP_TTL_MS).toISOString();
   const hourAgoIso = new Date(nowMs - HOUR_MS).toISOString();
   const dayAgoIso = new Date(nowMs - DAY_MS).toISOString();
+  const limits = resolvePhoneOtpLimits(env);
 
   const recordId = `pv_${crypto.randomUUID()}`;
   const rawOtp = generatePhoneOtp();
@@ -552,7 +609,7 @@ async function issueAndDeliverPhoneOtp(
         });
       }
 
-      if (countUserSendsSince(db, user.id, hourAgoIso) >= PHONE_OTP_USER_HOURLY_MAX) {
+      if (countUserSendsSince(db, user.id, hourAgoIso) >= limits.userHourlyMax) {
         throw new RollbackResultError<SendPhoneOtpResult>({
           ok: false,
           status: 429,
@@ -563,7 +620,7 @@ async function issueAndDeliverPhoneOtp(
         });
       }
 
-      if (countUserSendsSince(db, user.id, dayAgoIso) >= PHONE_OTP_USER_DAILY_MAX) {
+      if (countUserSendsSince(db, user.id, dayAgoIso) >= limits.userDailyMax) {
         throw new RollbackResultError<SendPhoneOtpResult>({
           ok: false,
           status: 429,
@@ -574,7 +631,7 @@ async function issueAndDeliverPhoneOtp(
         });
       }
 
-      if (countPhoneSendsSince(db, normalizedPhone, hourAgoIso) >= PHONE_OTP_PHONE_HOURLY_MAX) {
+      if (countPhoneSendsSince(db, normalizedPhone, hourAgoIso) >= limits.phoneHourlyMax) {
         throw new RollbackResultError<SendPhoneOtpResult>({
           ok: false,
           status: 429,
@@ -585,7 +642,7 @@ async function issueAndDeliverPhoneOtp(
         });
       }
 
-      if (countPhoneSendsSince(db, normalizedPhone, dayAgoIso) >= PHONE_OTP_PHONE_DAILY_MAX) {
+      if (countPhoneSendsSince(db, normalizedPhone, dayAgoIso) >= limits.phoneDailyMax) {
         throw new RollbackResultError<SendPhoneOtpResult>({
           ok: false,
           status: 429,

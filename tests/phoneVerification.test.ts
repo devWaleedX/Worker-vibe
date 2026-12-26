@@ -702,7 +702,174 @@ async function runPhoneVerificationTests() {
     assert.equal(ipBlocked, true, 'Strict per-IP limit must return 429 IP_RATE_LIMIT_REACHED');
 
     // -------------------------------------------------------------------------
-    // 17. Verify NO plaintext OTP codes were logged
+    // 17. Temporary dev-only OTP_HOURLY_LIMIT=10 (strictly NODE_ENV=development)
+    // -------------------------------------------------------------------------
+    assert.deepEqual(
+      pvMod.resolvePhoneOtpLimits({ NODE_ENV: 'production', OTP_HOURLY_LIMIT: '10' }),
+      {
+        userHourlyMax: 5,
+        phoneHourlyMax: 5,
+        userDailyMax: 10,
+        phoneDailyMax: 10,
+        isDevOverrideActive: false
+      },
+      'Production must ignore OTP_HOURLY_LIMIT completely'
+    );
+    assert.deepEqual(
+      pvMod.resolvePhoneOtpLimits({ NODE_ENV: 'test', OTP_HOURLY_LIMIT: '10' }),
+      {
+        userHourlyMax: 5,
+        phoneHourlyMax: 5,
+        userDailyMax: 10,
+        phoneDailyMax: 10,
+        isDevOverrideActive: false
+      },
+      'Non-development environments must ignore OTP_HOURLY_LIMIT'
+    );
+    for (const badVal of ['', '0', '-5', '10.5', 'abc']) {
+      assert.equal(
+        pvMod.resolvePhoneOtpLimits({ NODE_ENV: 'development', OTP_HOURLY_LIMIT: badVal }).userHourlyMax,
+        5,
+        `Invalid OTP_HOURLY_LIMIT="${badVal}" must fall back to production default 5`
+      );
+    }
+    assert.deepEqual(
+      pvMod.resolvePhoneOtpLimits({ NODE_ENV: 'development', OTP_HOURLY_LIMIT: '10' }),
+      {
+        userHourlyMax: 10,
+        phoneHourlyMax: 10,
+        userDailyMax: 20,
+        phoneDailyMax: 20,
+        isDevOverrideActive: true
+      }
+    );
+
+    const devLimitEnv = {
+      ...testEnv,
+      NODE_ENV: 'development',
+      OTP_HOURLY_LIMIT: '10'
+    };
+    const workerDev = await createVerifiedWorker('Worker DevOtp', 'workerdevotp@example.test', 'PK', '0300 8880008');
+    const devStatus0 = pvMod.getPhoneVerificationStatus(db, workerDev.userId, {
+      env: devLimitEnv,
+      smsOptions: { env: devLimitEnv },
+      now: () => currentNow
+    });
+    assert.equal(devStatus0.ok, true);
+    if (devStatus0.ok) {
+      assert.equal(devStatus0.data.hourlyRemaining, 10);
+      assert.equal(devStatus0.data.dailyRemaining, 20);
+    }
+
+    // 10 requests succeed within one rolling hour
+    for (let i = 1; i <= 10; i += 1) {
+      advanceMs(61_000);
+      const r = await pvMod.sendPhoneOtp(
+        db,
+        { userId: workerDev.userId, phone: '+923008880008' },
+        { env: devLimitEnv, smsOptions: { env: devLimitEnv }, smsProvider: mockSmsProvider, now: () => currentNow }
+      );
+      assert.equal(r.ok, true, `Dev send ${i}/10 in rolling hour should succeed`);
+      if (r.ok) {
+        assert.equal(r.remainingAttempts, 5);
+        assert.equal(r.cooldownSeconds, 60);
+      }
+    }
+
+    // 11th request within the same rolling hour is blocked (persisted in SQLite)
+    advanceMs(61_000);
+    const devStatusExhausted = pvMod.getPhoneVerificationStatus(db, workerDev.userId, {
+      env: devLimitEnv,
+      smsOptions: { env: devLimitEnv },
+      now: () => currentNow
+    });
+    assert.equal(devStatusExhausted.ok, true);
+    if (devStatusExhausted.ok) {
+      assert.equal(devStatusExhausted.data.hourlyRemaining, 0);
+    }
+    const devEleventhBlocked = await pvMod.sendPhoneOtp(
+      db,
+      { userId: workerDev.userId, phone: '+923008880008' },
+      { env: devLimitEnv, smsOptions: { env: devLimitEnv }, smsProvider: mockSmsProvider, now: () => currentNow }
+    );
+    assert.equal(devEleventhBlocked.ok, false);
+    assert.equal(devEleventhBlocked.status, 429);
+    assert.equal(devEleventhBlocked.code, 'USER_HOURLY_LIMIT_REACHED');
+
+    // Rolling 1-hour window reset: advance past 60 minutes from the oldest send
+    advanceMs(61 * 60_000);
+    const devAfterReset = await pvMod.sendPhoneOtp(
+      db,
+      { userId: workerDev.userId, phone: '+923008880008' },
+      { env: devLimitEnv, smsOptions: { env: devLimitEnv }, smsProvider: mockSmsProvider, now: () => currentNow }
+    );
+    assert.equal(devAfterReset.ok, true, 'Hourly limit must reset after the rolling 1-hour window');
+
+    const seedVerifiedWorkerDb = (id: string, email: string) => {
+      const ts = currentNow.toISOString();
+      dbMod.runStmt(
+        db,
+        `INSERT INTO users (
+          id, email, password_hash, full_name, role, country,
+          email_verified, phone_verified, is_legacy_account, onboarding_status,
+          created_at, updated_at
+        ) VALUES (?, ?, 'hash', ?, 'USER', 'Pakistan', 1, 0, 0, 'PHONE_VERIFICATION_PENDING', ?, ?)`,
+        [id, email, id, ts, ts]
+      );
+      return { userId: id };
+    };
+
+    // Per-phone hourly limit in development (10 allowed across distinct accounts, 11th blocked)
+    const devPhoneTarget = '+923007778889';
+    for (let i = 1; i <= 10; i += 1) {
+      advanceMs(61_000);
+      const u = seedVerifiedWorkerDb(`devphone-u${i}`, `devphone${i}@example.test`);
+      const r = await pvMod.sendPhoneOtp(
+        db,
+        { userId: u.userId, phone: devPhoneTarget },
+        { env: devLimitEnv, smsOptions: { env: devLimitEnv }, smsProvider: mockSmsProvider, now: () => currentNow }
+      );
+      assert.equal(r.ok, true, `Dev per-phone send ${i}/10 should succeed`);
+    }
+    advanceMs(61_000);
+    const u11 = seedVerifiedWorkerDb('devphone-u11', 'devphone11@example.test');
+    const devPhoneEleventhBlocked = await pvMod.sendPhoneOtp(
+      db,
+      { userId: u11.userId, phone: devPhoneTarget },
+      { env: devLimitEnv, smsOptions: { env: devLimitEnv }, smsProvider: mockSmsProvider, now: () => currentNow }
+    );
+    assert.equal(devPhoneEleventhBlocked.ok, false);
+    assert.equal(devPhoneEleventhBlocked.status, 429);
+    assert.equal(devPhoneEleventhBlocked.code, 'PHONE_HOURLY_LIMIT_REACHED');
+
+    // Production mode ignores OTP_HOURLY_LIMIT=10 and still enforces 5/hour
+    const prodOverrideEnv = {
+      ...testEnv,
+      NODE_ENV: 'production',
+      OTP_HOURLY_LIMIT: '10'
+    };
+    const workerProd = seedVerifiedWorkerDb('worker-prodotp', 'workerprodotp@example.test');
+    for (let i = 1; i <= 5; i += 1) {
+      advanceMs(61_000);
+      const r = await pvMod.sendPhoneOtp(
+        db,
+        { userId: workerProd.userId, phone: '+923009990009' },
+        { env: prodOverrideEnv, smsOptions: { env: prodOverrideEnv }, smsProvider: mockSmsProvider, now: () => currentNow }
+      );
+      assert.equal(r.ok, true, `Prod send ${i}/5 should succeed`);
+    }
+    advanceMs(61_000);
+    const prodSixthBlocked = await pvMod.sendPhoneOtp(
+      db,
+      { userId: workerProd.userId, phone: '+923009990009' },
+      { env: prodOverrideEnv, smsOptions: { env: prodOverrideEnv }, smsProvider: mockSmsProvider, now: () => currentNow }
+    );
+    assert.equal(prodSixthBlocked.ok, false);
+    assert.equal(prodSixthBlocked.status, 429);
+    assert.equal(prodSixthBlocked.code, 'USER_HOURLY_LIMIT_REACHED');
+
+    // -------------------------------------------------------------------------
+    // 18. Verify NO plaintext OTP codes were logged
     // -------------------------------------------------------------------------
     const combinedLogs = capturedLogs.join('\n');
     for (const otp of issuedOtps) {

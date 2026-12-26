@@ -3,6 +3,7 @@ import { Link, Navigate, useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
   CalendarClock,
+  Camera,
   CheckCircle2,
   Eye,
   FileImage,
@@ -21,6 +22,7 @@ import {
 import { useAuth } from '../context/AuthContext.tsx';
 import { useToast } from '../context/ToastContext.tsx';
 import { ApiError, syncDocumentMeta } from '../lib/api.ts';
+import { SelfieCameraCapture } from './SelfieCameraCapture.tsx';
 import authImage from '../assets/images/hero_modern_tech_office_1794298134147.jpg';
 import type {
   IdentityDocumentKind,
@@ -141,6 +143,7 @@ export function IdentityVerificationPage() {
   } | null>(null);
   const [loadingPreviewDocId, setLoadingPreviewDocId] = useState<string | null>(null);
   const [deletingDocId, setDeletingDocId] = useState<string | null>(null);
+  const [selfieCameraOpen, setSelfieCameraOpen] = useState(false);
 
   const access = useMemo(() => getIdentityVerificationAccessDecision(user), [user]);
 
@@ -1256,15 +1259,32 @@ export function IdentityVerificationPage() {
                             )}
 
                             {editable && (
-                              <button
-                                type="button"
-                                onClick={() => fileInputRefs.current[kind]?.click()}
-                                disabled={Boolean(slot?.uploading) || !hasSavedDraft}
-                                className="inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-teal-700/30 bg-teal-50/70 px-4 text-xs font-semibold text-teal-900 transition hover:bg-teal-100/70 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-slate-50 disabled:text-slate-400 whitespace-nowrap"
-                              >
-                                <Upload className="h-3.5 w-3.5" />
-                                {uploaded ? 'Replace' : 'Upload'}
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => fileInputRefs.current[kind]?.click()}
+                                  disabled={Boolean(slot?.uploading) || !hasSavedDraft}
+                                  className="inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-teal-700/30 bg-teal-50/70 px-4 text-xs font-semibold text-teal-900 transition hover:bg-teal-100/70 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-slate-50 disabled:text-slate-400 whitespace-nowrap"
+                                >
+                                  <Upload className="h-3.5 w-3.5" />
+                                  {uploaded
+                                    ? 'Replace'
+                                    : kind === 'SELFIE'
+                                      ? 'Upload Existing'
+                                      : 'Upload'}
+                                </button>
+                                {kind === 'SELFIE' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelfieCameraOpen((prev) => !prev)}
+                                    disabled={Boolean(slot?.uploading) || !hasSavedDraft}
+                                    className="inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 text-xs font-semibold text-slate-900 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-slate-50 disabled:text-slate-400 whitespace-nowrap"
+                                  >
+                                    <Camera className="h-3.5 w-3.5" />
+                                    {selfieCameraOpen ? 'Close Camera' : 'Take Live Selfie'}
+                                  </button>
+                                )}
+                              </>
                             )}
 
                             {editable && uploaded && (
@@ -1284,6 +1304,17 @@ export function IdentityVerificationPage() {
                             )}
                           </div>
                         </div>
+
+                        {kind === 'SELFIE' && selfieCameraOpen && editable && hasSavedDraft && (
+                          <SelfieCameraCapture
+                            onCapture={(file) => {
+                              setSelfieCameraOpen(false);
+                              void handleFileSelected('SELFIE', file, Boolean(uploaded));
+                            }}
+                            onCancel={() => setSelfieCameraOpen(false)}
+                            onFallbackToUpload={() => fileInputRefs.current.SELFIE?.click()}
+                          />
+                        )}
                       </div>
                     );
                   })}

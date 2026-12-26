@@ -4,6 +4,7 @@ import express from 'express';
 import cookieParser from 'cookie-parser';
 import dotenv from 'dotenv';
 import { getDb } from './src/server/db.ts';
+import { migrateLegacyPendingReviewSubmissions } from './src/server/identityVerification.ts';
 import { createApiRouter } from './src/server/apiRoutes.ts';
 import {
   injectServerSeo,
@@ -18,6 +19,7 @@ const isProduction = process.env.NODE_ENV === 'production';
 
 async function startServer() {
   const db = await getDb();
+  migrateLegacyPendingReviewSubmissions(db);
   const app = express();
 
   app.disable('x-powered-by');

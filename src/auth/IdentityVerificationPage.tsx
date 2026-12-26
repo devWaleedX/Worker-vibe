@@ -1473,6 +1473,7 @@ export function IdentityVerificationPage() {
                   <ul className="divide-y divide-slate-200/80 border-y border-slate-200/80">
                     {statusData.history.map((entry) => {
                       const entryMeta = getIdentityStatusMeta(entry.status);
+                      const isLegacyPending = entry.status === 'PENDING_REVIEW';
                       return (
                         <li key={entry.id} className="space-y-1 py-3.5 text-xs">
                           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1490,11 +1491,16 @@ export function IdentityVerificationPage() {
                               </span>
                             </p>
                             <span className="text-slate-500 tabular-nums">
-                              {entryMeta.label} · {formatShortDate(entry.submittedAt)}
+                              {isLegacyPending ? 'Legacy status (historical)' : entryMeta.label} ·{' '}
+                              {formatShortDate(entry.submittedAt)}
                             </span>
                           </div>
                           {entry.reviewReason && (
-                            <p className="leading-5 text-slate-600">{entry.reviewReason}</p>
+                            <p className="leading-5 text-slate-600">
+                              {isLegacyPending
+                                ? 'Historical submission recorded before automated local verification was enabled. Superseded — please use the latest status above.'
+                                : entry.reviewReason}
+                            </p>
                           )}
                         </li>
                       );

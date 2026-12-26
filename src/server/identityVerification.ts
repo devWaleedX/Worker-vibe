@@ -728,6 +728,245 @@ function buildResubmissionInfo(
   };
 }
 
+const LEGACY_MANUAL_REVIEW_PATTERN =
+  /manual\s+(admin\s+)?review|queued for manual|awaiting manual/i;
+
+export function sanitizeLegacyCheckReason(
+  checkName: string,
+  outcome: IdentityCheckOutcome,
+  reason: string
+): string {
+  if (!reason || !LEGACY_MANUAL_REVIEW_PATTERN.test(reason)) {
+    return reason;
+  }
+  if (outcome === 'PROVIDER_NOT_CONFIGURED') {
+    return 'External verification provider is not configured. No automated face match, duplicate face, liveness, or government document authenticity check was performed.';
+  }
+  switch (checkName) {
+    case 'DOCUMENT_EXPIRY_CHECK':
+      return 'Document expiry date could not be reliably extracted. Please upload a clearer image showing the expiry date and resubmit.';
+    case 'EXTRACTED_DETAILS_COMPARISON':
+      return 'Detail comparison could not be completed because local OCR extraction was incomplete or unavailable. Please upload clearer images showing all printed text and resubmit.';
+    case 'LOCAL_OCR_EXTRACTION':
+      return 'Local OCR could not confidently read required document fields. Please upload clearer, well-lit document images and resubmit.';
+    default:
+      return reason
+        .replace(/;?\s*manual\s+(admin\s+)?review\s+(is\s+)?required\.?/gi, '. Automated verification could not be completed; please upload clearer images and resubmit.')
+        .replace(/queued for manual\s+(admin\s+)?review\.?/gi, 'could not be completed automatically; please resubmit.')
+        .replace(/awaiting manual\s+(admin\s+)?review\.?/gi, 'requires automated resubmission.');
+  }
+}
+
+function sanitizeActiveVerificationReason(reason: string | null): string | null {
+  if (!reason || !LEGACY_MANUAL_REVIEW_PATTERN.test(reason)) {
+    return reason;
+  }
+  return 'This legacy submission could not be completed under the current automated local verification policy. Please review your details, ensure your document images are clear and unexpired, and resubmit.';
+}
+
+export interface LegacyPendingReviewMigrationResult {
+  verificationId: string;
+  userId: string;
+  previousStatus: 'PENDING_REVIEW';
+  nextStatus: 'RESUBMISSION_REQUIRED' | 'REJECTED';
+  resubmissionCount: number;
+  reason: string;
+  updatedCheckReasons: number;
+}
+
+function resolveSingleLegacyPendingReviewTx(
+  db: Database,
+  verifRow: IdentityVerificationDbRow,
+  nowIso: string
+): LegacyPendingReviewMigrationResult | null {
+  if (verifRow.status !== 'PENDING_REVIEW') {
+    return null;
+  }
+
+  const resubCount = Number(verifRow.resubmission_count);
+  const maxResub = Number(verifRow.max_resubmissions);
+
+  const latestHist = queryOne<{ submission_number: number }>(
+    db,
+    `SELECT submission_number
+     FROM identity_verification_history
+     WHERE verification_id = ? AND user_id = ?
+     ORDER BY submission_number DESC
+     LIMIT 1`,
+    [verifRow.id, verifRow.user_id]
+  );
+
+  const latestCheckSub = latestHist
+    ? Number(latestHist.submission_number)
+    : Number(
+        queryOne<{ max_sub: number | null }>(
+          db,
+          `SELECT MAX(submission_number) AS max_sub
+           FROM identity_verification_checks
+           WHERE verification_id = ? AND user_id = ?`,
+          [verifRow.id, verifRow.user_id]
+        )?.max_sub ?? 0
+      );
+
+  const storedChecks = queryAll<
+    IdentityCheckDbRow & { id: string }
+  >(
+    db,
+    `SELECT id, check_name, outcome, severity, reason
+     FROM identity_verification_checks
+     WHERE verification_id = ? AND user_id = ? AND submission_number = ?
+     ORDER BY id ASC`,
+    [verifRow.id, verifRow.user_id, latestCheckSub]
+  );
+
+  let updatedCheckReasons = 0;
+  const sanitizedChecks: IdentityCheckResult[] = storedChecks.map((row) => {
+    const cleanReason = sanitizeLegacyCheckReason(row.check_name, row.outcome, row.reason);
+    if (cleanReason !== row.reason) {
+      runStmt(
+        db,
+        `UPDATE identity_verification_checks SET reason = ? WHERE id = ?`,
+        [cleanReason, row.id]
+      );
+      updatedCheckReasons += 1;
+    }
+    return {
+      check: row.check_name,
+      outcome: row.outcome,
+      severity: row.severity,
+      reason: cleanReason
+    };
+  });
+
+  // Never auto-approve a legacy PENDING_REVIEW submission from stale stored PASS results.
+  // Do NOT increment resubmission_count during migration.
+  const evaluated = evaluateIdentityDecision({
+    checks: sanitizedChecks,
+    nextResubmissionCount: resubCount,
+    maxResubmissions: maxResub
+  });
+
+  const nextStatus: 'RESUBMISSION_REQUIRED' | 'REJECTED' =
+    evaluated.decision === 'APPROVED'
+      ? resubCount >= maxResub
+        ? 'REJECTED'
+        : 'RESUBMISSION_REQUIRED'
+      : evaluated.decision;
+
+  const nextReason =
+    evaluated.decision === 'APPROVED'
+      ? 'This legacy submission cannot be approved automatically from stored historical check results. Please review your details and resubmit under the automated local verification policy.'
+      : sanitizeActiveVerificationReason(evaluated.reason) ||
+        'One or more required local checks could not be completed automatically. Please review your details, upload clearer document images, and resubmit.';
+
+  runStmt(
+    db,
+    `UPDATE identity_verifications
+     SET status = ?,
+         review_reason = ?,
+         updated_at = ?
+     WHERE id = ? AND user_id = ? AND status = 'PENDING_REVIEW'`,
+    [nextStatus, nextReason, nowIso, verifRow.id, verifRow.user_id]
+  );
+
+  runStmt(
+    db,
+    `UPDATE users
+     SET identity_verification_status = ?,
+         updated_at = ?
+     WHERE id = ? AND identity_verification_status != 'APPROVED'`,
+    [nextStatus, nowIso, verifRow.user_id]
+  );
+
+  return {
+    verificationId: verifRow.id,
+    userId: verifRow.user_id,
+    previousStatus: 'PENDING_REVIEW',
+    nextStatus,
+    resubmissionCount: resubCount,
+    reason: nextReason,
+    updatedCheckReasons
+  };
+}
+
+/**
+ * Safely and idempotently resolves a single Worker's legacy PENDING_REVIEW submission
+ * (without incrementing resubmission_count or altering documents/registry/history).
+ */
+export function resolveLegacyPendingReviewForUser(
+  db: Database,
+  userId: string,
+  now: Date = new Date()
+): LegacyPendingReviewMigrationResult | null {
+  const pendingRow = queryOne<IdentityVerificationDbRow>(
+    db,
+    `SELECT * FROM identity_verifications WHERE user_id = ? AND status = 'PENDING_REVIEW'`,
+    [userId]
+  );
+  if (!pendingRow) {
+    // Also keep users.identity_verification_status in sync if an identity_verifications
+    // row was already migrated away from PENDING_REVIEW while users remained stale.
+    const existingVerif = queryOne<{ status: IdentityVerificationStatus }>(
+      db,
+      `SELECT status FROM identity_verifications WHERE user_id = ?`,
+      [userId]
+    );
+    if (existingVerif && existingVerif.status !== 'PENDING_REVIEW') {
+      const userStatusRow = queryOne<{ identity_verification_status: IdentityVerificationStatus }>(
+        db,
+        `SELECT identity_verification_status FROM users WHERE id = ?`,
+        [userId]
+      );
+      if (userStatusRow?.identity_verification_status === 'PENDING_REVIEW') {
+        runTransaction(db, () => {
+          runStmt(
+            db,
+            `UPDATE users
+             SET identity_verification_status = ?,
+                 updated_at = ?
+             WHERE id = ? AND identity_verification_status = 'PENDING_REVIEW'`,
+            [existingVerif.status, now.toISOString(), userId]
+          );
+        });
+      }
+    }
+    return null;
+  }
+
+  return runTransaction(db, () =>
+    resolveSingleLegacyPendingReviewTx(db, pendingRow, now.toISOString())
+  );
+}
+
+/**
+ * Batch migration run on server startup (and callable directly in maintenance/tests).
+ * Re-evaluates all legacy PENDING_REVIEW rows in identity_verifications idempotently.
+ */
+export function migrateLegacyPendingReviewSubmissions(
+  db: Database,
+  now: Date = new Date()
+): { migratedCount: number; results: LegacyPendingReviewMigrationResult[] } {
+  const pendingRows = queryAll<IdentityVerificationDbRow>(
+    db,
+    `SELECT * FROM identity_verifications WHERE status = 'PENDING_REVIEW' ORDER BY created_at ASC`
+  );
+  if (pendingRows.length === 0) {
+    return { migratedCount: 0, results: [] };
+  }
+
+  const nowIso = now.toISOString();
+  const results = runTransaction(db, () => {
+    const out: LegacyPendingReviewMigrationResult[] = [];
+    for (const row of pendingRows) {
+      const res = resolveSingleLegacyPendingReviewTx(db, row, nowIso);
+      if (res) out.push(res);
+    }
+    return out;
+  });
+
+  return { migratedCount: results.length, results };
+}
+
 export function getWorkerIdentityStatus(
   db: Database,
   userId: string,
@@ -737,6 +976,8 @@ export function getWorkerIdentityStatus(
   if (!elig.ok) {
     return { ok: false, status: elig.status, code: elig.code, error: elig.error };
   }
+
+  resolveLegacyPendingReviewForUser(db, userId, getNow(deps));
 
   const verifRow = queryOne<IdentityVerificationDbRow>(
     db,
@@ -776,7 +1017,7 @@ export function getWorkerIdentityStatus(
       check: c.check_name,
       outcome: c.outcome,
       severity: c.severity,
-      reason: c.reason
+      reason: sanitizeLegacyCheckReason(c.check_name, c.outcome, c.reason)
     }));
   }
 
@@ -786,12 +1027,19 @@ export function getWorkerIdentityStatus(
   const resubCount = verifRow ? Number(verifRow.resubmission_count) : 0;
   const maxResub = verifRow ? Number(verifRow.max_resubmissions) : IDENTITY_MAX_RESUBMISSIONS;
 
+  const publicVerification = verifRow ? mapVerificationPublic(verifRow) : null;
+  if (publicVerification) {
+    publicVerification.reviewReason = sanitizeActiveVerificationReason(
+      publicVerification.reviewReason
+    );
+  }
+
   return {
     ok: true,
     status: 200,
     data: {
       status: effectiveStatus,
-      verification: verifRow ? mapVerificationPublic(verifRow) : null,
+      verification: publicVerification,
       documents: docs,
       history,
       latestChecks,
@@ -824,6 +1072,8 @@ export function getWorkerIdentityHistory(
   if (!elig.ok) {
     return { ok: false, status: elig.status, code: elig.code, error: elig.error };
   }
+
+  resolveLegacyPendingReviewForUser(db, userId, getNow(deps));
 
   const verifRow = queryOne<IdentityVerificationDbRow>(
     db,
@@ -908,6 +1158,8 @@ export function upsertWorkerIdentityDraft(
     documentType,
     normalizedDocumentNumber
   );
+
+  resolveLegacyPendingReviewForUser(db, userId, now);
 
   const existing = queryOne<IdentityVerificationDbRow>(
     db,
@@ -1073,6 +1325,8 @@ export async function uploadWorkerIdentityDocument(params: {
   if (!elig.ok) {
     return { ok: false, status: elig.status, code: elig.code, error: elig.error };
   }
+
+  resolveLegacyPendingReviewForUser(params.db, params.userId, getNow(params.deps));
 
   const verifRow = queryOne<IdentityVerificationDbRow>(
     params.db,
@@ -1281,6 +1535,8 @@ export async function deleteWorkerIdentityDocument(
       error: 'You do not have permission to access this document.'
     };
   }
+
+  resolveLegacyPendingReviewForUser(db, userId, getNow(deps));
 
   const verif = queryOne<IdentityVerificationDbRow>(
     db,
@@ -1844,6 +2100,8 @@ export async function submitWorkerIdentityVerification(params: {
 
   const now = getNow(params.deps);
   const nowIso = now.toISOString();
+
+  resolveLegacyPendingReviewForUser(params.db, params.userId, now);
 
   const existing = queryOne<IdentityVerificationDbRow>(
     params.db,

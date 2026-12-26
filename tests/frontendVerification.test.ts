@@ -185,6 +185,25 @@ async function runFrontendVerificationTests() {
       registrationFeeStatus: 'PAID' as const,
       registrationFeeMode: 'LIVE' as const
     }),
+    '/identity-verification'
+  );
+  assert.equal(
+    getDefaultDashboardPath({
+      ...phoneVerifiedUser,
+      registrationFeeStatus: 'PAID' as const,
+      registrationFeeMode: 'LIVE' as const,
+      identityVerificationStatus: 'APPROVED' as const
+    }),
+    '/onboarding'
+  );
+  assert.equal(
+    getDefaultDashboardPath({
+      ...phoneVerifiedUser,
+      registrationFeeStatus: 'PAID' as const,
+      registrationFeeMode: 'LIVE' as const,
+      identityVerificationStatus: 'APPROVED' as const,
+      onboardingCompletedAt: '2026-12-20T00:00:00.000Z'
+    }),
     '/dashboard'
   );
 

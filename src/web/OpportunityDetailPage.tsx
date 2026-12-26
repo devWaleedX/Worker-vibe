@@ -25,7 +25,10 @@ import {
 } from '../lib/api.ts';
 import {
   isWorkerDemoOnboardingPending,
+  isWorkerIdentityVerificationPending,
+  isWorkerOnboardingDeadlineExpired,
   isWorkerPhoneVerificationPending,
+  isWorkerProfessionalOnboardingPending,
   isWorkerRegistrationFeePending,
   useAuth
 } from '../context/AuthContext.tsx';
@@ -75,6 +78,9 @@ export function OpportunityDetailPage() {
         !isWorkerPhoneVerificationPending(user) &&
         !isWorkerRegistrationFeePending(user) &&
         !isWorkerDemoOnboardingPending(user) &&
+        !isWorkerIdentityVerificationPending(user) &&
+        !isWorkerProfessionalOnboardingPending(user) &&
+        !isWorkerOnboardingDeadlineExpired(user) &&
         applyModalOpen
     )
   });
@@ -553,6 +559,36 @@ export function OpportunityDetailPage() {
                         'Demo fee completed (no real payment). Applications stay locked until Identity Verification and onboarding are completed.',
                         'info'
                       );
+                      return;
+                    }
+                    if (isWorkerOnboardingDeadlineExpired(user)) {
+                      showToast(
+                        'Your 30-day onboarding window has expired. Re-payment is required to resume onboarding and unlock applications.',
+                        'info'
+                      );
+                      navigate(
+                        user.identityVerificationStatus === 'APPROVED'
+                          ? '/onboarding'
+                          : '/identity-verification'
+                      );
+                      return;
+                    }
+                    if (isWorkerIdentityVerificationPending(user)) {
+                      showToast(
+                        user.identityVerificationStatus === 'PENDING_REVIEW'
+                          ? 'Your identity verification is pending review. Applications stay locked until approval and onboarding.'
+                          : 'Complete identity verification before submitting applications.',
+                        'info'
+                      );
+                      navigate('/identity-verification');
+                      return;
+                    }
+                    if (isWorkerProfessionalOnboardingPending(user)) {
+                      showToast(
+                        'Complete Professional Onboarding before submitting applications.',
+                        'info'
+                      );
+                      navigate('/onboarding');
                       return;
                     }
                     setApplyModalOpen(true);

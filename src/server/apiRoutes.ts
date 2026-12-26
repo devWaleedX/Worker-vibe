@@ -47,6 +47,23 @@ import {
   getRegistrationFeeStatus
 } from './registrationFee.ts';
 import {
+  IDENTITY_ALLOWED_DOCUMENT_TYPES,
+  IDENTITY_MAX_SINGLE_UPLOAD_REQUEST_BYTES,
+  IDENTITY_MAX_SUBMIT_REQUEST_BYTES,
+  MultipartValidationError,
+  checkIdentityVerificationEligibility,
+  deleteWorkerIdentityDocument,
+  getRequiredDocumentCategories,
+  getWorkerIdentityHistory,
+  getWorkerIdentityStatus,
+  parseIdentityMultipartRequest,
+  readWorkerOwnIdentityDocument,
+  submitWorkerIdentityVerification,
+  uploadWorkerIdentityDocument,
+  upsertWorkerIdentityDraft,
+  type IdentityVerificationDeps
+} from './identityVerification.ts';
+import {
   DEV_RESET_CONFIRMATION_PHRASE,
   DEV_RESET_CSRF_HEADER,
   DEV_RESET_CSRF_HEADER_VALUE,
@@ -76,10 +93,13 @@ import {
 } from '../shared/validation.ts';
 import { normalizePhoneToE164 } from '../shared/phone.ts';
 import {
+  buildOnboardingDeadlineInfo,
   isRegistrationFeeExemptAccount,
   isRegistrationFeePaid,
   type AuthUser,
   type FullApplicantProfile,
+  type IdentityDocumentType,
+  type IdentityVerificationStatus,
   type OnboardingStatus,
   type PaidProjectRecord,
   type PlatformStats,
@@ -222,6 +242,7 @@ export interface ApiRouterOptions {
   emailOptions?: EmailServiceOptions;
   emailProvider?: EmailProviderAdapter;
   phoneVerificationDeps?: PhoneVerificationDeps;
+  identityVerificationDeps?: IdentityVerificationDeps;
 }
 
 // Lightweight rate limiter for auth endpoints
@@ -264,6 +285,32 @@ function scopedRateLimit(scope: string, maxReqs: number, windowMs: number) {
         code: 'IP_RATE_LIMIT_REACHED',
         retryAfterSeconds,
         error: 'Too many requests from this network. Please wait and try again.'
+      });
+      return;
+    }
+    bucket.count += 1;
+    next();
+  };
+}
+
+function scopedUserRateLimit(scope: string, maxReqs: number, windowMs: number) {
+  return (req: AuthedRequest, res: Response, next: NextFunction) => {
+    const actor = req.user?.id || req.ip || req.socket.remoteAddress || 'local';
+    const key = `${scope}:user:${actor}`;
+    const now = Date.now();
+    const bucket = rateLimitBuckets.get(key);
+    if (!bucket || now > bucket.resetAt) {
+      rateLimitBuckets.set(key, { count: 1, resetAt: now + windowMs });
+      next();
+      return;
+    }
+    if (bucket.count >= maxReqs) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSeconds));
+      res.status(429).json({
+        code: 'RATE_LIMIT_REACHED',
+        retryAfterSeconds,
+        error: 'Too many requests. Please wait and try again.'
       });
       return;
     }
@@ -329,6 +376,8 @@ async function resolveAuthUser(req: Request): Promise<AuthUser | null> {
               registration_fee_status, registration_fee_mode,
               registration_fee_amount_cents, registration_fee_currency,
               registration_fee_updated_at,
+              identity_verification_status, registration_fee_paid_at,
+              onboarding_deadline_at, onboarding_completed_at,
               is_suspended, deleted_at
        FROM users WHERE id = ?`,
       [decoded.sub]
@@ -384,6 +433,18 @@ async function resolveAuthUser(req: Request): Promise<AuthUser | null> {
         : undefined,
       registrationFeeUpdatedAt: row.registration_fee_updated_at
         ? String(row.registration_fee_updated_at)
+        : null,
+      identityVerificationStatus: row.identity_verification_status
+        ? (String(row.identity_verification_status) as IdentityVerificationStatus)
+        : 'NOT_STARTED',
+      registrationFeePaidAt: row.registration_fee_paid_at
+        ? String(row.registration_fee_paid_at)
+        : null,
+      onboardingDeadlineAt: row.onboarding_deadline_at
+        ? String(row.onboarding_deadline_at)
+        : null,
+      onboardingCompletedAt: row.onboarding_completed_at
+        ? String(row.onboarding_completed_at)
         : null,
       companyId,
       companySlug
@@ -504,6 +565,95 @@ function sendRegistrationFeeOrOnboardingBlocked(
       error: errorByContext[context]
     });
     return true;
+  }
+
+  if (
+    !isRegistrationFeeExemptAccount(user) &&
+    Boolean(user.emailVerified) &&
+    Boolean(user.phoneVerified) &&
+    isRegistrationFeePaid(user.registrationFeeStatus, user.registrationFeeMode)
+  ) {
+    const idvStatus: IdentityVerificationStatus = user.identityVerificationStatus ?? 'NOT_STARTED';
+    const deadline = buildOnboardingDeadlineInfo({
+      registrationFeeStatus: user.registrationFeeStatus,
+      registrationFeeMode: user.registrationFeeMode,
+      registrationFeePaidAt: user.registrationFeePaidAt,
+      onboardingDeadlineAt: user.onboardingDeadlineAt,
+      onboardingCompletedAt: user.onboardingCompletedAt
+    });
+
+    if (deadline.isExpired) {
+      const preservedNote =
+        idvStatus === 'APPROVED'
+          ? ' Your previously approved identity verification remains preserved.'
+          : '';
+      res.status(403).json({
+        code: 'ONBOARDING_DEADLINE_EXPIRED',
+        feeRequired: true,
+        onboardingRequired: true,
+        deadlineExpired: true,
+        identityVerificationStatus: idvStatus,
+        onboardingDeadlineAt: deadline.onboardingDeadlineAt,
+        error: `Your 30-day onboarding window has expired. A new real $1 USD registration fee payment is required to start a new 30-day window.${preservedNote}`
+      });
+      return true;
+    }
+
+    if (idvStatus === 'PENDING_REVIEW') {
+      const errorByContext = {
+        dashboard:
+          'Your identity verification is pending review. Dashboard access remains restricted until review is approved and onboarding is completed.',
+        apply:
+          'Your identity verification is pending review. Applications remain restricted until review is approved and onboarding is completed.',
+        proposal:
+          'Your identity verification is pending review. Proposals remain restricted until review is approved and onboarding is completed.',
+        notifications:
+          'Your identity verification is pending review. Notifications remain restricted until review is approved and onboarding is completed.'
+      };
+      res.status(403).json({
+        code: 'IDENTITY_PENDING_REVIEW',
+        onboardingRequired: true,
+        identityVerificationStatus: idvStatus,
+        error: errorByContext[context]
+      });
+      return true;
+    }
+
+    if (idvStatus !== 'APPROVED') {
+      const errorByContext = {
+        dashboard: 'Complete Worker identity verification before accessing your dashboard.',
+        apply: 'Complete Worker identity verification before submitting applications.',
+        proposal: 'Complete Worker identity verification before sending project proposals.',
+        notifications: 'Complete Worker identity verification before accessing notifications.'
+      };
+      res.status(403).json({
+        code: 'IDENTITY_VERIFICATION_REQUIRED',
+        onboardingRequired: true,
+        identityVerificationStatus: idvStatus,
+        error: errorByContext[context]
+      });
+      return true;
+    }
+
+    if (!user.onboardingCompletedAt) {
+      const errorByContext = {
+        dashboard:
+          'Your identity is approved. Complete Professional Onboarding before accessing your dashboard.',
+        apply:
+          'Your identity is approved. Complete Professional Onboarding before submitting applications.',
+        proposal:
+          'Your identity is approved. Complete Professional Onboarding before sending project proposals.',
+        notifications:
+          'Your identity is approved. Complete Professional Onboarding before accessing notifications.'
+      };
+      res.status(403).json({
+        code: 'PROFESSIONAL_ONBOARDING_REQUIRED',
+        onboardingRequired: true,
+        identityVerificationStatus: idvStatus,
+        error: errorByContext[context]
+      });
+      return true;
+    }
   }
 
   return false;
@@ -965,6 +1115,18 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
           : undefined,
         registrationFeeUpdatedAt: row.registration_fee_updated_at
           ? String(row.registration_fee_updated_at)
+          : null,
+        identityVerificationStatus: row.identity_verification_status
+          ? (String(row.identity_verification_status) as IdentityVerificationStatus)
+          : 'NOT_STARTED',
+        registrationFeePaidAt: row.registration_fee_paid_at
+          ? String(row.registration_fee_paid_at)
+          : null,
+        onboardingDeadlineAt: row.onboarding_deadline_at
+          ? String(row.onboarding_deadline_at)
+          : null,
+        onboardingCompletedAt: row.onboarding_completed_at
+          ? String(row.onboarding_completed_at)
           : null,
         companyId,
         companySlug
@@ -1463,6 +1625,409 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
         res.status(200).json(result.data);
       } catch {
         res.status(500).json({ error: 'Unable to record demo registration fee confirmation right now.' });
+      }
+    }
+  );
+
+  // ============================================================================
+  // 1E. WORKER IDENTITY VERIFICATION APIS (Phase 5, Step 4)
+  // Worker-only, email+phone verified, real PAID/LIVE registration fee required.
+  // No Admin review UI, no frontend pages, no paid KYC API calls.
+  // ============================================================================
+  const identityDeps = options.identityVerificationDeps;
+  const ALLOWED_IDENTITY_META_KEYS = new Set([
+    'documentType',
+    'legalFullName',
+    'dateOfBirth',
+    'documentCountry',
+    'documentNumber'
+  ]);
+
+  const rejectUnexpectedIdentityKeys = (raw: unknown): boolean => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+    return Object.keys(raw as Record<string, unknown>).every((k) =>
+      ALLOWED_IDENTITY_META_KEYS.has(k)
+    );
+  };
+
+  router.get(
+    '/auth/identity/status',
+    requireSameOriginWhenPresent,
+    scopedRateLimit('identity-status-auth', 60, 60_000),
+    requireAuth(['USER']),
+    async (req: AuthedRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      try {
+        const db = await getDb();
+        const result = getWorkerIdentityStatus(db, req.user!.id, identityDeps);
+        if (!result.ok) {
+          res.status(result.status).json({ code: result.code, error: result.error });
+          return;
+        }
+        res.status(result.status).json(result.data);
+      } catch {
+        res.status(500).json({ error: 'Unable to load identity verification status right now.' });
+      }
+    }
+  );
+
+  router.get(
+    '/auth/identity/history',
+    requireSameOriginWhenPresent,
+    scopedRateLimit('identity-history-auth', 60, 60_000),
+    requireAuth(['USER']),
+    async (req: AuthedRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      try {
+        const db = await getDb();
+        const result = getWorkerIdentityHistory(db, req.user!.id);
+        if (!result.ok) {
+          res.status(result.status).json({ code: result.code, error: result.error });
+          return;
+        }
+        res.status(result.status).json(result.data);
+      } catch {
+        res.status(500).json({ error: 'Unable to load identity submission history right now.' });
+      }
+    }
+  );
+
+  router.get(
+    '/auth/identity/requirements',
+    requireSameOriginWhenPresent,
+    scopedRateLimit('identity-requirements-auth', 60, 60_000),
+    requireAuth(['USER']),
+    async (req: AuthedRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      try {
+        const db = await getDb();
+        const elig = checkIdentityVerificationEligibility(db, req.user!.id);
+        if (!elig.ok) {
+          res.status(elig.status).json({ code: elig.code, error: elig.error });
+          return;
+        }
+        const rawType = typeof req.query.documentType === 'string'
+          ? req.query.documentType.trim().toUpperCase()
+          : '';
+        if (rawType && !IDENTITY_ALLOWED_DOCUMENT_TYPES.includes(rawType as IdentityDocumentType)) {
+          res.status(400).json({
+            code: 'INVALID_DOCUMENT_TYPE',
+            error: 'Supported document types are NATIONAL_ID, PASSPORT, and DRIVERS_LICENSE.'
+          });
+          return;
+        }
+        res.status(200).json({
+          requiredDocuments: getRequiredDocumentCategories(
+            rawType ? (rawType as IdentityDocumentType) : undefined
+          )
+        });
+      } catch {
+        res.status(500).json({ error: 'Unable to load document requirements right now.' });
+      }
+    }
+  );
+
+  router.post(
+    '/auth/identity/draft',
+    requireSameOriginWhenPresent,
+    scopedRateLimit('identity-draft-auth', 40, 60_000),
+    requireAuth(['USER']),
+    scopedUserRateLimit('identity-draft-write', 15, 60_000),
+    async (req: AuthedRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      if (!rejectUnexpectedIdentityKeys(req.body)) {
+        res.status(400).json({
+          code: 'UNEXPECTED_FIELD',
+          error: 'Only documentType, legalFullName, dateOfBirth, documentCountry, and documentNumber are accepted.'
+        });
+        return;
+      }
+
+      try {
+        const db = await getDb();
+        const body = req.body as Record<string, unknown>;
+        const result = upsertWorkerIdentityDraft(
+          db,
+          req.user!.id,
+          {
+            documentType: body.documentType,
+            legalFullName: body.legalFullName,
+            dateOfBirth: body.dateOfBirth,
+            documentCountry: body.documentCountry,
+            documentNumber: body.documentNumber
+          },
+          identityDeps
+        );
+        if (!result.ok) {
+          res.status(result.status).json({ code: result.code, error: result.error });
+          return;
+        }
+        res.status(result.status).json(result.data);
+      } catch {
+        res.status(500).json({ error: 'Unable to save identity verification details right now.' });
+      }
+    }
+  );
+
+  router.post(
+    '/auth/identity/documents',
+    requireSameOriginWhenPresent,
+    scopedRateLimit('identity-upload-auth', 60, 60_000),
+    requireAuth(['USER']),
+    scopedUserRateLimit('identity-upload-write', 20, 60_000),
+    async (req: AuthedRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      try {
+        const db = await getDb();
+        const elig = checkIdentityVerificationEligibility(db, req.user!.id);
+        if (!elig.ok) {
+          res.status(elig.status).json({ code: elig.code, error: elig.error });
+          return;
+        }
+
+        const parsed = await parseIdentityMultipartRequest(req, {
+          maxFiles: 1,
+          maxTotalBytes: IDENTITY_MAX_SINGLE_UPLOAD_REQUEST_BYTES,
+          allowedFileFields: ['file', 'document']
+        });
+
+        if (parsed.files.length !== 1) {
+          res.status(400).json({
+            code: 'FILE_REQUIRED',
+            error: 'Upload exactly one document image per request.'
+          });
+          return;
+        }
+
+        const allowedTextKeys = new Set(['kind', 'documentType', 'replace']);
+        for (const key of Object.keys(parsed.fields)) {
+          if (!allowedTextKeys.has(key)) {
+            res.status(400).json({
+              code: 'UNEXPECTED_FIELD',
+              error: 'Unexpected form field in document upload.'
+            });
+            return;
+          }
+        }
+
+        const uploadedFile = parsed.files[0];
+        const replace = parsed.fields.replace === 'true';
+        const result = await uploadWorkerIdentityDocument({
+          db,
+          userId: req.user!.id,
+          kindRaw: parsed.fields.kind,
+          documentTypeRaw: parsed.fields.documentType,
+          replace,
+          file: {
+            buffer: uploadedFile.buffer,
+            declaredMimeType: uploadedFile.declaredMimeType,
+            originalFileName: uploadedFile.originalFileName
+          },
+          deps: identityDeps
+        });
+
+        if (!result.ok) {
+          res.status(result.status).json({ code: result.code, error: result.error });
+          return;
+        }
+        res.status(result.status).json(result.data);
+      } catch (err) {
+        if (err instanceof MultipartValidationError) {
+          res.status(err.status).json({ code: err.code, error: err.message });
+          return;
+        }
+        res.status(500).json({ error: 'Unable to upload identity document right now.' });
+      }
+    }
+  );
+
+  router.get(
+    '/auth/identity/documents/:documentId/content',
+    requireSameOriginWhenPresent,
+    scopedRateLimit('identity-doc-read', 40, 60_000),
+    requireAuth(['USER']),
+    async (req: AuthedRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      try {
+        const documentId = String(req.params.documentId || '').trim();
+        if (!/^idoc_[0-9a-f]{24}$/i.test(documentId)) {
+          res.status(400).json({ code: 'INVALID_DOCUMENT_ID', error: 'Invalid document ID.' });
+          return;
+        }
+        const db = await getDb();
+        const result = await readWorkerOwnIdentityDocument(
+          db,
+          req.user!.id,
+          documentId,
+          identityDeps
+        );
+        if (!result.ok) {
+          res.status(result.status).json({ code: result.code, error: result.error });
+          return;
+        }
+        const ext =
+          result.mimeType === 'image/png'
+            ? 'png'
+            : result.mimeType === 'image/webp'
+              ? 'webp'
+              : 'jpg';
+        res.setHeader('Content-Type', result.mimeType);
+        res.setHeader('Content-Disposition', `attachment; filename="identity-document.${ext}"`);
+        res.status(200).send(result.buffer);
+      } catch {
+        res.status(500).json({ error: 'Unable to retrieve identity document right now.' });
+      }
+    }
+  );
+
+  router.delete(
+    '/auth/identity/documents/:documentId',
+    requireSameOriginWhenPresent,
+    scopedRateLimit('identity-doc-delete', 20, 60_000),
+    requireAuth(['USER']),
+    async (req: AuthedRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      try {
+        const documentId = String(req.params.documentId || '').trim();
+        if (!/^idoc_[0-9a-f]{24}$/i.test(documentId)) {
+          res.status(400).json({ code: 'INVALID_DOCUMENT_ID', error: 'Invalid document ID.' });
+          return;
+        }
+        const db = await getDb();
+        const result = await deleteWorkerIdentityDocument(
+          db,
+          req.user!.id,
+          documentId,
+          identityDeps
+        );
+        if (!result.ok) {
+          res.status(result.status).json({ code: result.code, error: result.error });
+          return;
+        }
+        res.status(result.status).json(result.data);
+      } catch {
+        res.status(500).json({ error: 'Unable to delete identity document right now.' });
+      }
+    }
+  );
+
+  router.post(
+    '/auth/identity/submit',
+    requireSameOriginWhenPresent,
+    scopedRateLimit('identity-submit-auth', 40, 60_000),
+    requireAuth(['USER']),
+    scopedUserRateLimit('identity-submit-write', 10, 60_000),
+    async (req: AuthedRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      try {
+        const db = await getDb();
+        const elig = checkIdentityVerificationEligibility(db, req.user!.id);
+        if (!elig.ok) {
+          res.status(elig.status).json({ code: elig.code, error: elig.error });
+          return;
+        }
+
+        const contentType = String(req.headers['content-type'] || '');
+        if (/^multipart\/form-data\s*;/i.test(contentType)) {
+          const parsed = await parseIdentityMultipartRequest(req, {
+            maxFiles: 4,
+            maxTotalBytes: IDENTITY_MAX_SUBMIT_REQUEST_BYTES,
+            allowedFileFields: [
+              'DOCUMENT_FRONT',
+              'DOCUMENT_BACK',
+              'DOCUMENT_DATA_PAGE',
+              'SELFIE'
+            ]
+          });
+
+          const fieldKeys = Object.keys(parsed.fields);
+          for (const key of fieldKeys) {
+            if (!ALLOWED_IDENTITY_META_KEYS.has(key)) {
+              res.status(400).json({
+                code: 'UNEXPECTED_FIELD',
+                error: 'Unexpected form field in identity submission.'
+              });
+              return;
+            }
+          }
+
+          const hasMeta = fieldKeys.length > 0;
+          const result = await submitWorkerIdentityVerification({
+            db,
+            userId: req.user!.id,
+            metadataInput: hasMeta
+              ? {
+                  documentType: parsed.fields.documentType,
+                  legalFullName: parsed.fields.legalFullName,
+                  dateOfBirth: parsed.fields.dateOfBirth,
+                  documentCountry: parsed.fields.documentCountry,
+                  documentNumber: parsed.fields.documentNumber
+                }
+              : undefined,
+            uploadedFiles: parsed.files,
+            deps: identityDeps
+          });
+
+          if (!result.ok) {
+            res.status(result.status).json({
+              code: result.code,
+              error: result.error,
+              ...(result.details ? { details: result.details } : {})
+            });
+            return;
+          }
+          res.status(result.status).json(result.data);
+          return;
+        }
+
+        // JSON submission (uses previously uploaded draft documents)
+        const rawBody: unknown = req.body === undefined || req.body === null ? {} : req.body;
+        if (typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+          res.status(400).json({ code: 'INVALID_BODY', error: 'Invalid request payload.' });
+          return;
+        }
+        const bodyObj = rawBody as Record<string, unknown>;
+        const bodyKeys = Object.keys(bodyObj);
+        if (bodyKeys.length > 0 && !rejectUnexpectedIdentityKeys(bodyObj)) {
+          res.status(400).json({
+            code: 'UNEXPECTED_FIELD',
+            error: 'Unexpected field in identity submission payload.'
+          });
+          return;
+        }
+
+        const result = await submitWorkerIdentityVerification({
+          db,
+          userId: req.user!.id,
+          metadataInput:
+            bodyKeys.length > 0
+              ? {
+                  documentType: bodyObj.documentType,
+                  legalFullName: bodyObj.legalFullName,
+                  dateOfBirth: bodyObj.dateOfBirth,
+                  documentCountry: bodyObj.documentCountry,
+                  documentNumber: bodyObj.documentNumber
+                }
+              : undefined,
+          deps: identityDeps
+        });
+
+        if (!result.ok) {
+          res.status(result.status).json({
+            code: result.code,
+            error: result.error,
+            ...(result.details ? { details: result.details } : {})
+          });
+          return;
+        }
+        res.status(result.status).json(result.data);
+      } catch (err) {
+        if (err instanceof MultipartValidationError) {
+          res.status(err.status).json({ code: err.code, error: err.message });
+          return;
+        }
+        res.status(500).json({ error: 'Unable to submit identity verification right now.' });
       }
     }
   );

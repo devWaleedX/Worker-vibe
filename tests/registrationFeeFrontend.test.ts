@@ -295,7 +295,7 @@ async function runTests() {
   const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
   assert.match(appSource, /path="\/registration-fee"/);
   assert.match(appSource, /<RegistrationFeePage\s*\/>/);
-  assert.doesNotMatch(appSource, /path="\/identity-verification"/);
+  assert.match(appSource, /path="\/identity-verification"/);
 
   const pageSource = fs.readFileSync(
     path.resolve(process.cwd(), 'src/auth/RegistrationFeePage.tsx'),

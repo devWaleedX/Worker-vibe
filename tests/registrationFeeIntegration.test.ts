@@ -94,12 +94,21 @@ async function runTests() {
 
     const paidWorker = makeWorker({
       registrationFeeStatus: 'PAID',
-      registrationFeeMode: 'LIVE'
+      registrationFeeMode: 'LIVE',
+      identityVerificationStatus: 'NOT_STARTED'
     });
     assert.equal(isWorkerRegistrationFeePending(paidWorker), false);
     assert.equal(isWorkerDemoOnboardingPending(paidWorker), false);
     assert.equal(isRegistrationFeePaid(paidWorker.registrationFeeStatus, paidWorker.registrationFeeMode), true);
-    assert.equal(getDefaultDashboardPath(paidWorker), '/dashboard');
+    assert.equal(getDefaultDashboardPath(paidWorker), '/identity-verification');
+
+    const completedPaidWorker = makeWorker({
+      registrationFeeStatus: 'PAID',
+      registrationFeeMode: 'LIVE',
+      identityVerificationStatus: 'APPROVED',
+      onboardingCompletedAt: '2026-12-20T00:00:00.000Z'
+    });
+    assert.equal(getDefaultDashboardPath(completedPaidWorker), '/dashboard');
 
     const legacy = makeWorker({
       isLegacyAccount: true,
@@ -223,6 +232,13 @@ async function runTests() {
     insertWorker({ id: 'w-fee-unpaid', email: 'unpaid@example.test', feeStatus: 'UNPAID', feeMode: 'NONE' });
     insertWorker({ id: 'w-fee-demo', email: 'demo@example.test', feeStatus: 'DEMO_COMPLETED', feeMode: 'DEMO' });
     insertWorker({ id: 'w-fee-paid', email: 'paid@example.test', feeStatus: 'PAID', feeMode: 'LIVE' });
+    db.run(
+      `UPDATE users
+       SET identity_verification_status = 'APPROVED',
+           onboarding_completed_at = ?
+       WHERE id = 'w-fee-paid'`,
+      [now]
+    );
     insertWorker({
       id: 'w-fee-legacy',
       email: 'legacy-fee@example.test',

@@ -1,0 +1,2541 @@
+import crypto from 'node:crypto';
+import Busboy from 'busboy';
+import type { Request } from 'express';
+import type { Database } from 'sql.js';
+import {
+  IDENTITY_MAX_RESUBMISSIONS,
+  buildOnboardingDeadlineInfo,
+  canResubmitIdentityVerification,
+  isRegistrationFeePaid,
+  type IdentityDocumentKind,
+  type IdentityDocumentMimeType,
+  type IdentityDocumentType,
+  type IdentitySubmissionHistoryEntry,
+  type IdentityVerification,
+  type IdentityVerificationStatus,
+  type OnboardingDeadlineInfo,
+  type RegistrationFeeMode,
+  type RegistrationFeeStatus,
+  type UserRole
+} from '../shared/types.ts';
+import { queryAll, queryOne, runStmt, runTransaction } from './db.ts';
+import {
+  IDENTITY_ALLOWED_KINDS,
+  IDENTITY_MAX_FILE_SIZE_BYTES,
+  IdentityStorageError,
+  createLocalEncryptedIdentityStorage,
+  getIdentityDocumentKindRequirement,
+  storeIdentityDocumentWithMetadata,
+  validateDocumentKindSet,
+  validateIdentityImage,
+  type ExternalIdentityVerificationProvider,
+  type IdentityDocumentStorageAdapter,
+  type IdentityImageValidationInput
+} from './identityStorage.ts';
+import {
+  getDefaultLocalOcrExtractor,
+  normalizeCountryCodeOrName
+} from './localOcr.ts';
+
+export const DUPLICATE_CNIC_ERROR_MESSAGE =
+  'An account already exists with this CNIC. You cannot create another Worker account using the same CNIC. Please sign in to your existing account or recover your account access.';
+
+export const IDENTITY_ALLOWED_DOCUMENT_TYPES: readonly IdentityDocumentType[] = [
+  'NATIONAL_ID',
+  'PASSPORT',
+  'DRIVERS_LICENSE'
+] as const;
+
+export const IDENTITY_MAX_SINGLE_UPLOAD_REQUEST_BYTES = 6 * 1024 * 1024; // 5 MB image + multipart overhead
+export const IDENTITY_MAX_SUBMIT_REQUEST_BYTES = 22 * 1024 * 1024; // up to 4 x 5 MB + multipart overhead
+export const IDENTITY_MAX_MULTIPART_FIELDS = 10;
+export const IDENTITY_MAX_MULTIPART_FIELD_BYTES = 2048;
+
+const FORBIDDEN_CLIENT_FIELDS = new Set([
+  'storagekey',
+  'storage_key',
+  'storagepath',
+  'storage_path',
+  'filepath',
+  'file_path',
+  'status',
+  'resubmissioncount',
+  'resubmission_count',
+  'maxresubmissions',
+  'max_resubmissions',
+  'reviewedby',
+  'reviewed_by',
+  'reviewedat',
+  'reviewed_at',
+  'reviewreason',
+  'review_reason',
+  'encrypted',
+  'sha256checksum',
+  'sha256_checksum',
+  'documentnumberhash',
+  'document_number_hash',
+  'userid',
+  'user_id',
+  'verificationid',
+  'verification_id'
+]);
+
+const DOB_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
+const MIN_HMAC_SECRET_LENGTH = 32;
+
+// =============================================================================
+// Automated Check & Paid-Provider Interfaces
+// =============================================================================
+
+export type IdentityCheckOutcome =
+  | 'PASS'
+  | 'FAIL'
+  | 'INCONCLUSIVE'
+  | 'PROVIDER_NOT_CONFIGURED';
+
+export interface IdentityCheckResult {
+  check: string;
+  outcome: IdentityCheckOutcome;
+  severity: 'BLOCKING' | 'ADVISORY';
+  reason: string;
+}
+
+export interface LocalOcrExtractedFields {
+  legalFullName?: string | null;
+  dateOfBirth?: string | null; // YYYY-MM-DD
+  documentNumber?: string | null;
+  expiryDate?: string | null; // YYYY-MM-DD
+  documentCountry?: string | null;
+  confidence?: number | null; // 0..1
+}
+
+export type LocalOcrResult =
+  | { status: 'EXTRACTED'; fields: LocalOcrExtractedFields; engine: string }
+  | { status: 'UNREADABLE'; reason: string }
+  | { status: 'UNAVAILABLE'; reason: string }
+  | { status: 'FAILED'; reason: string };
+
+/**
+ * Pluggable local/free OCR contract. No remote network calls are made by default.
+ */
+export interface LocalOcrExtractor {
+  readonly engineName: string;
+  extract(params: {
+    documentType: IdentityDocumentType;
+    frontOrDataPage: Buffer;
+    backImage?: Buffer;
+  }): Promise<LocalOcrResult>;
+}
+
+export const unavailableLocalOcrExtractor: LocalOcrExtractor = {
+  engineName: 'none',
+  async extract(): Promise<LocalOcrResult> {
+    return {
+      status: 'UNAVAILABLE',
+      reason: 'No local OCR engine is configured; manual review is required.'
+    };
+  }
+};
+
+export interface PaidProviderStatuses {
+  faceMatch: 'PROVIDER_NOT_CONFIGURED';
+  duplicateFaceDetection: 'PROVIDER_NOT_CONFIGURED';
+  livenessDetection: 'PROVIDER_NOT_CONFIGURED';
+  documentAuthenticity: 'PROVIDER_NOT_CONFIGURED';
+}
+
+export function getInactivePaidProviderStatuses(): PaidProviderStatuses {
+  return {
+    faceMatch: 'PROVIDER_NOT_CONFIGURED',
+    duplicateFaceDetection: 'PROVIDER_NOT_CONFIGURED',
+    livenessDetection: 'PROVIDER_NOT_CONFIGURED',
+    documentAuthenticity: 'PROVIDER_NOT_CONFIGURED'
+  };
+}
+
+export interface IdentityVerificationDeps {
+  storage?: IdentityDocumentStorageAdapter;
+  hmacSecret?: string;
+  ocrExtractor?: LocalOcrExtractor;
+  externalProvider?: ExternalIdentityVerificationProvider | null;
+  now?: () => Date;
+}
+
+function getNow(deps?: IdentityVerificationDeps): Date {
+  return deps?.now ? deps.now() : new Date();
+}
+
+function getStorage(deps?: IdentityVerificationDeps): IdentityDocumentStorageAdapter {
+  if (deps?.storage) return deps.storage;
+  return createLocalEncryptedIdentityStorage();
+}
+
+export function parseIdentityDocumentHmacSecret(
+  rawSecret: string | undefined | null
+): string {
+  if (typeof rawSecret !== 'string') {
+    throw new IdentityVerificationConfigError(
+      'Identity document hashing secret is not configured.'
+    );
+  }
+  const trimmed = rawSecret.trim();
+  if (
+    trimmed.length < MIN_HMAC_SECRET_LENGTH ||
+    /^replace-with-/i.test(trimmed) ||
+    /^(.)\1+$/.test(trimmed)
+  ) {
+    throw new IdentityVerificationConfigError(
+      'Identity document hashing secret is missing or invalid.'
+    );
+  }
+  return trimmed;
+}
+
+function getHmacSecret(deps?: IdentityVerificationDeps): string {
+  return parseIdentityDocumentHmacSecret(
+    deps?.hmacSecret ?? process.env.IDENTITY_DOCUMENT_HMAC_SECRET
+  );
+}
+
+export class IdentityVerificationConfigError extends Error {
+  readonly code = 'IDENTITY_CONFIG_ERROR';
+  constructor(message: string) {
+    super(message);
+    this.name = 'IdentityVerificationConfigError';
+  }
+}
+
+// =============================================================================
+// Public-Safe Types (never expose storageKey, filesystem paths, HMAC, or full ID)
+// =============================================================================
+
+export interface PublicIdentityDocumentSummary {
+  id: string;
+  kind: IdentityDocumentKind;
+  mimeType: IdentityDocumentMimeType;
+  byteSize: number;
+  encrypted: boolean;
+  createdAt: string;
+}
+
+export interface IdentityDocumentRequirementView {
+  documentType: IdentityDocumentType;
+  requiredKinds: IdentityDocumentKind[];
+  optionalKinds: IdentityDocumentKind[];
+}
+
+export interface IdentityResubmissionInfo {
+  canResubmit: boolean;
+  resubmissionCount: number;
+  maxResubmissions: number;
+  remainingAttempts: number;
+}
+
+export interface IdentityStatusPayload {
+  status: IdentityVerificationStatus;
+  verification: IdentityVerification | null;
+  documents: PublicIdentityDocumentSummary[];
+  history: IdentitySubmissionHistoryEntry[];
+  latestChecks: IdentityCheckResult[];
+  resubmission: IdentityResubmissionInfo;
+  requiredDocuments: IdentityDocumentRequirementView[];
+  deadline: OnboardingDeadlineInfo;
+  paidProviders: PaidProviderStatuses;
+}
+
+// =============================================================================
+// Eligibility Guard
+// =============================================================================
+
+interface IdentityUserRow {
+  id: string;
+  role: UserRole;
+  is_legacy_account: number;
+  email_verified: number;
+  phone_verified: number;
+  is_suspended: number;
+  deleted_at: string | null;
+  registration_fee_status: RegistrationFeeStatus;
+  registration_fee_mode: RegistrationFeeMode;
+  identity_verification_status: IdentityVerificationStatus;
+  registration_fee_paid_at: string | null;
+  onboarding_deadline_at: string | null;
+  onboarding_completed_at: string | null;
+}
+
+export type EligibilityResult =
+  | { ok: true; user: IdentityUserRow }
+  | { ok: false; status: 401 | 403; code: string; error: string };
+
+/**
+ * Strictly requires:
+ * - Active, non-suspended, non-deleted authenticated Worker (role = 'USER')
+ * - Non-legacy Worker account
+ * - Verified email AND verified phone
+ * - Real PAID/LIVE registration fee (DEMO_COMPLETED / DEMO strictly rejected)
+ */
+export function checkIdentityVerificationEligibility(
+  db: Database,
+  userId: string
+): EligibilityResult {
+  const row = queryOne<IdentityUserRow>(
+    db,
+    `SELECT id, role, is_legacy_account, email_verified, phone_verified,
+            is_suspended, deleted_at,
+            registration_fee_status, registration_fee_mode,
+            identity_verification_status,
+            registration_fee_paid_at, onboarding_deadline_at, onboarding_completed_at
+     FROM users
+     WHERE id = ?`,
+    [userId]
+  );
+
+  if (!row || row.deleted_at || Boolean(row.is_suspended)) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'AUTH_REQUIRED',
+      error: 'Authentication required.'
+    };
+  }
+
+  if (row.role !== 'USER') {
+    return {
+      ok: false,
+      status: 403,
+      code: 'WORKER_ONLY',
+      error: 'Identity verification is available only for Worker accounts.'
+    };
+  }
+
+  if (Boolean(row.is_legacy_account)) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'IDENTITY_LEGACY_EXEMPT',
+      error: 'Legacy Worker accounts are not enrolled in this identity verification workflow.'
+    };
+  }
+
+  if (!Boolean(row.email_verified)) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'EMAIL_VERIFICATION_REQUIRED',
+      error: 'Verify your email address before starting identity verification.'
+    };
+  }
+
+  if (!Boolean(row.phone_verified)) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'PHONE_VERIFICATION_REQUIRED',
+      error: 'Verify your phone number before starting identity verification.'
+    };
+  }
+
+  if (!isRegistrationFeePaid(row.registration_fee_status, row.registration_fee_mode)) {
+    const isDemo =
+      row.registration_fee_status === 'DEMO_COMPLETED' ||
+      row.registration_fee_mode === 'DEMO';
+    return {
+      ok: false,
+      status: 403,
+      code: 'REGISTRATION_FEE_PAYMENT_REQUIRED',
+      error: isDemo
+        ? 'Demo registration fee confirmation does not qualify as a real payment. Complete the real $1 USD registration fee before identity verification.'
+        : 'Complete the $1 USD registration fee payment before starting identity verification.'
+    };
+  }
+
+  return { ok: true, user: row };
+}
+
+function checkOnboardingDeadlineForIdentityWrite(
+  user: IdentityUserRow,
+  now: Date
+): { ok: true } | { ok: false; status: 403; code: 'ONBOARDING_DEADLINE_EXPIRED'; error: string } {
+  const deadline = buildOnboardingDeadlineInfo({
+    registrationFeeStatus: user.registration_fee_status,
+    registrationFeeMode: user.registration_fee_mode,
+    registrationFeePaidAt: user.registration_fee_paid_at,
+    onboardingDeadlineAt: user.onboarding_deadline_at,
+    onboardingCompletedAt: user.onboarding_completed_at,
+    now
+  });
+  if (deadline.isExpired) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'ONBOARDING_DEADLINE_EXPIRED',
+      error:
+        'Your 30-day onboarding window has expired. A new real $1 USD registration fee payment is required to start a new 30-day window.'
+    };
+  }
+  return { ok: true };
+}
+
+// =============================================================================
+// Input Normalization & Hashing
+// =============================================================================
+
+export interface IdentityMetadataInput {
+  documentType: unknown;
+  legalFullName: unknown;
+  dateOfBirth: unknown;
+  documentCountry: unknown;
+  documentNumber: unknown;
+}
+
+export interface NormalizedIdentityMetadata {
+  documentType: IdentityDocumentType;
+  legalFullName: string;
+  dateOfBirth: string;
+  documentCountry: string;
+  normalizedDocumentNumber: string;
+  documentNumberLast4: string;
+}
+
+export function normalizeDocumentNumber(
+  documentType: IdentityDocumentType,
+  raw: string
+): string {
+  const cleaned = raw.replace(/[\s\-_.\/]+/g, '').toUpperCase();
+  if (!/^[A-Z0-9]+$/.test(cleaned)) {
+    throw new Error('Document number may only contain letters, digits, spaces, or hyphens.');
+  }
+  const minLen = documentType === 'DRIVERS_LICENSE' ? 4 : 5;
+  const maxLen = documentType === 'PASSPORT' ? 20 : 24;
+  if (cleaned.length < minLen || cleaned.length > maxLen) {
+    throw new Error(`Document number must be between ${minLen} and ${maxLen} characters.`);
+  }
+  return cleaned;
+}
+
+export function hashDocumentNumber(
+  hmacSecret: string,
+  documentCountry: string,
+  documentType: IdentityDocumentType,
+  normalizedDocumentNumber: string
+): string {
+  // For CNIC/NATIONAL_ID, hash canonically so formatting variants collide identically.
+  const payload = `wv-idv-v1:${documentCountry.toUpperCase()}:${documentType}:${normalizedDocumentNumber}`;
+  return crypto.createHmac('sha256', hmacSecret).update(payload, 'utf8').digest('hex');
+}
+
+function isValidCalendarDate(dateStr: string): boolean {
+  const m = DOB_PATTERN.exec(dateStr);
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
+  );
+}
+
+function computeAgeYears(dobStr: string, now: Date): number {
+  const [y, m, d] = dobStr.split('-').map(Number);
+  let age = now.getUTCFullYear() - y;
+  const monthDiff = now.getUTCMonth() + 1 - m;
+  if (monthDiff < 0 || (monthDiff === 0 && now.getUTCDate() < d)) {
+    age -= 1;
+  }
+  return age;
+}
+
+export function validateAndNormalizeIdentityMetadata(
+  input: IdentityMetadataInput,
+  now: Date = new Date()
+):
+  | { ok: true; data: NormalizedIdentityMetadata }
+  | { ok: false; error: string } {
+  const rawType = typeof input.documentType === 'string' ? input.documentType.trim().toUpperCase() : '';
+  if (!IDENTITY_ALLOWED_DOCUMENT_TYPES.includes(rawType as IdentityDocumentType)) {
+    return {
+      ok: false,
+      error: 'Select a valid document type: NATIONAL_ID, PASSPORT, or DRIVERS_LICENSE.'
+    };
+  }
+  const documentType = rawType as IdentityDocumentType;
+
+  const legalFullName =
+    typeof input.legalFullName === 'string'
+      ? input.legalFullName.replace(/\s+/g, ' ').trim()
+      : '';
+  if (legalFullName.length < 2 || legalFullName.length > 120) {
+    return { ok: false, error: 'Enter your legal full name (2 to 120 characters).' };
+  }
+
+  const dateOfBirth =
+    typeof input.dateOfBirth === 'string' ? input.dateOfBirth.trim() : '';
+  if (!isValidCalendarDate(dateOfBirth)) {
+    return { ok: false, error: 'Enter a valid date of birth in YYYY-MM-DD format.' };
+  }
+  const age = computeAgeYears(dateOfBirth, now);
+  if (age < 18 || age > 120) {
+    return { ok: false, error: 'You must be at least 18 years old to verify your identity.' };
+  }
+
+  const documentCountry =
+    typeof input.documentCountry === 'string'
+      ? input.documentCountry.replace(/\s+/g, ' ').trim().toUpperCase()
+      : '';
+  if (documentCountry.length < 2 || documentCountry.length > 64) {
+    return { ok: false, error: 'Enter a valid document issuing country.' };
+  }
+
+  const rawDocNumber =
+    typeof input.documentNumber === 'string' ? input.documentNumber.trim() : '';
+  let normalizedDocumentNumber: string;
+  try {
+    normalizedDocumentNumber = normalizeDocumentNumber(documentType, rawDocNumber);
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Enter a valid document number.'
+    };
+  }
+
+  const documentNumberLast4 = normalizedDocumentNumber.slice(-4);
+  return {
+    ok: true,
+    data: {
+      documentType,
+      legalFullName,
+      dateOfBirth,
+      documentCountry,
+      normalizedDocumentNumber,
+      documentNumberLast4
+    }
+  };
+}
+
+// =============================================================================
+// DB Row Mappers (strictly stripping internal hashes & storage keys)
+// =============================================================================
+
+interface IdentityVerificationDbRow {
+  id: string;
+  user_id: string;
+  status: IdentityVerificationStatus;
+  document_type: IdentityDocumentType;
+  legal_full_name: string;
+  date_of_birth: string;
+  document_country: string;
+  document_number_hash: string;
+  document_number_last4: string;
+  resubmission_count: number;
+  max_resubmissions: number;
+  review_reason: string | null;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  submitted_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface IdentityDocumentDbRow {
+  id: string;
+  verification_id: string;
+  user_id: string;
+  kind: IdentityDocumentKind;
+  storage_key: string;
+  mime_type: IdentityDocumentMimeType;
+  byte_size: number;
+  sha256_checksum: string;
+  encrypted: number;
+  created_at: string;
+}
+
+interface IdentityHistoryDbRow {
+  id: string;
+  verification_id: string;
+  user_id: string;
+  submission_number: number;
+  document_type: IdentityDocumentType;
+  document_number_last4: string;
+  status: IdentityVerificationStatus;
+  review_reason: string | null;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  submitted_at: string;
+  created_at: string;
+}
+
+interface IdentityCheckDbRow {
+  check_name: string;
+  outcome: IdentityCheckOutcome;
+  severity: 'BLOCKING' | 'ADVISORY';
+  reason: string;
+}
+
+function mapVerificationPublic(row: IdentityVerificationDbRow): IdentityVerification {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    status: row.status,
+    documentType: row.document_type,
+    legalFullName: row.legal_full_name,
+    dateOfBirth: row.date_of_birth,
+    documentCountry: row.document_country,
+    documentNumberLast4: row.document_number_last4,
+    resubmissionCount: Number(row.resubmission_count),
+    maxResubmissions: Number(row.max_resubmissions),
+    reviewReason: row.review_reason ?? null,
+    reviewedBy: row.reviewed_by ?? null,
+    reviewedAt: row.reviewed_at ?? null,
+    submittedAt: row.submitted_at ?? null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
+}
+
+function mapDocumentPublic(row: IdentityDocumentDbRow): PublicIdentityDocumentSummary {
+  return {
+    id: row.id,
+    kind: row.kind,
+    mimeType: row.mime_type,
+    byteSize: Number(row.byte_size),
+    encrypted: row.encrypted === 1,
+    createdAt: row.created_at
+  };
+}
+
+function mapHistoryPublic(row: IdentityHistoryDbRow): IdentitySubmissionHistoryEntry {
+  return {
+    id: row.id,
+    verificationId: row.verification_id,
+    userId: row.user_id,
+    submissionNumber: Number(row.submission_number),
+    documentType: row.document_type,
+    documentNumberLast4: row.document_number_last4,
+    status: row.status,
+    reviewReason: row.review_reason ?? null,
+    reviewedBy: row.reviewed_by ?? null,
+    reviewedAt: row.reviewed_at ?? null,
+    submittedAt: row.submitted_at,
+    createdAt: row.created_at
+  };
+}
+
+export function getRequiredDocumentCategories(
+  documentType?: IdentityDocumentType
+): IdentityDocumentRequirementView[] {
+  const types = documentType ? [documentType] : IDENTITY_ALLOWED_DOCUMENT_TYPES;
+  return types.map((dt) => {
+    const req = getIdentityDocumentKindRequirement(dt);
+    return {
+      documentType: dt,
+      requiredKinds: [...req.required],
+      optionalKinds: [...req.optional]
+    };
+  });
+}
+
+function findDuplicateDocumentHash(
+  db: Database,
+  userId: string,
+  documentNumberHash: string
+): boolean {
+  const registryHit = queryOne<{ owner_user_id: string | null; status: string }>(
+    db,
+    `SELECT owner_user_id, status
+     FROM identity_document_registry
+     WHERE document_number_hash = ?`,
+    [documentNumberHash]
+  );
+  if (registryHit) {
+    if (registryHit.owner_user_id !== userId) {
+      return true;
+    }
+  }
+
+  const verifHit = queryOne<{ user_id: string }>(
+    db,
+    `SELECT user_id
+     FROM identity_verifications
+     WHERE document_number_hash = ? AND user_id != ?`,
+    [documentNumberHash, userId]
+  );
+  return Boolean(verifHit);
+}
+
+// =============================================================================
+// Status, History, and Requirements Operations
+// =============================================================================
+
+export type IdentityApiResult<T> =
+  | { ok: true; status: 200 | 201; data: T }
+  | { ok: false; status: 400 | 401 | 403 | 404 | 409 | 413 | 422 | 500 | 503; code: string; error: string; details?: Record<string, unknown> };
+
+function buildResubmissionInfo(
+  status: IdentityVerificationStatus,
+  resubmissionCount: number,
+  maxResubmissions: number = IDENTITY_MAX_RESUBMISSIONS
+): IdentityResubmissionInfo {
+  return {
+    canResubmit: canResubmitIdentityVerification(status, resubmissionCount, maxResubmissions),
+    resubmissionCount,
+    maxResubmissions,
+    remainingAttempts: Math.max(0, maxResubmissions - resubmissionCount)
+  };
+}
+
+export function getWorkerIdentityStatus(
+  db: Database,
+  userId: string,
+  deps?: IdentityVerificationDeps
+): IdentityApiResult<IdentityStatusPayload> {
+  const elig = checkIdentityVerificationEligibility(db, userId);
+  if (!elig.ok) {
+    return { ok: false, status: elig.status, code: elig.code, error: elig.error };
+  }
+
+  const verifRow = queryOne<IdentityVerificationDbRow>(
+    db,
+    `SELECT * FROM identity_verifications WHERE user_id = ?`,
+    [userId]
+  );
+
+  const docs = verifRow
+    ? queryAll<IdentityDocumentDbRow>(
+        db,
+        `SELECT * FROM identity_documents WHERE verification_id = ? AND user_id = ? ORDER BY created_at ASC`,
+        [verifRow.id, userId]
+      ).map(mapDocumentPublic)
+    : [];
+
+  const history = verifRow
+    ? queryAll<IdentityHistoryDbRow>(
+        db,
+        `SELECT * FROM identity_verification_history
+         WHERE verification_id = ? AND user_id = ?
+         ORDER BY submission_number DESC`,
+        [verifRow.id, userId]
+      ).map(mapHistoryPublic)
+    : [];
+
+  let latestChecks: IdentityCheckResult[] = [];
+  if (verifRow && history.length > 0) {
+    const latestSubmissionNum = history[0].submissionNumber;
+    latestChecks = queryAll<IdentityCheckDbRow>(
+      db,
+      `SELECT check_name, outcome, severity, reason
+       FROM identity_verification_checks
+       WHERE verification_id = ? AND user_id = ? AND submission_number = ?
+       ORDER BY id ASC`,
+      [verifRow.id, userId, latestSubmissionNum]
+    ).map((c) => ({
+      check: c.check_name,
+      outcome: c.outcome,
+      severity: c.severity,
+      reason: c.reason
+    }));
+  }
+
+  const effectiveStatus: IdentityVerificationStatus = verifRow
+    ? verifRow.status
+    : elig.user.identity_verification_status;
+  const resubCount = verifRow ? Number(verifRow.resubmission_count) : 0;
+  const maxResub = verifRow ? Number(verifRow.max_resubmissions) : IDENTITY_MAX_RESUBMISSIONS;
+
+  return {
+    ok: true,
+    status: 200,
+    data: {
+      status: effectiveStatus,
+      verification: verifRow ? mapVerificationPublic(verifRow) : null,
+      documents: docs,
+      history,
+      latestChecks,
+      resubmission: buildResubmissionInfo(effectiveStatus, resubCount, maxResub),
+      requiredDocuments: getRequiredDocumentCategories(verifRow?.document_type),
+      deadline: buildOnboardingDeadlineInfo({
+        registrationFeeStatus: elig.user.registration_fee_status,
+        registrationFeeMode: elig.user.registration_fee_mode,
+        registrationFeePaidAt: elig.user.registration_fee_paid_at,
+        onboardingDeadlineAt: elig.user.onboarding_deadline_at,
+        onboardingCompletedAt: elig.user.onboarding_completed_at,
+        now: getNow(deps)
+      }),
+      paidProviders: getInactivePaidProviderStatuses()
+    }
+  };
+}
+
+export function getWorkerIdentityHistory(
+  db: Database,
+  userId: string
+): IdentityApiResult<{
+  status: IdentityVerificationStatus;
+  history: IdentitySubmissionHistoryEntry[];
+  resubmission: IdentityResubmissionInfo;
+}> {
+  const elig = checkIdentityVerificationEligibility(db, userId);
+  if (!elig.ok) {
+    return { ok: false, status: elig.status, code: elig.code, error: elig.error };
+  }
+
+  const verifRow = queryOne<IdentityVerificationDbRow>(
+    db,
+    `SELECT * FROM identity_verifications WHERE user_id = ?`,
+    [userId]
+  );
+
+  const history = verifRow
+    ? queryAll<IdentityHistoryDbRow>(
+        db,
+        `SELECT * FROM identity_verification_history
+         WHERE verification_id = ? AND user_id = ?
+         ORDER BY submission_number DESC`,
+        [verifRow.id, userId]
+      ).map(mapHistoryPublic)
+    : [];
+
+  const status = verifRow ? verifRow.status : elig.user.identity_verification_status;
+  const resubCount = verifRow ? Number(verifRow.resubmission_count) : 0;
+  const maxResub = verifRow ? Number(verifRow.max_resubmissions) : IDENTITY_MAX_RESUBMISSIONS;
+
+  return {
+    ok: true,
+    status: 200,
+    data: {
+      status,
+      history,
+      resubmission: buildResubmissionInfo(status, resubCount, maxResub)
+    }
+  };
+}
+
+// =============================================================================
+// Draft Initialization / Update
+// =============================================================================
+
+export function upsertWorkerIdentityDraft(
+  db: Database,
+  userId: string,
+  input: IdentityMetadataInput,
+  deps?: IdentityVerificationDeps
+): IdentityApiResult<{
+  verification: IdentityVerification;
+  requiredDocuments: IdentityDocumentRequirementView;
+  resubmission: IdentityResubmissionInfo;
+}> {
+  const elig = checkIdentityVerificationEligibility(db, userId);
+  if (!elig.ok) {
+    return { ok: false, status: elig.status, code: elig.code, error: elig.error };
+  }
+
+  const now = getNow(deps);
+  const nowIso = now.toISOString();
+  const normalized = validateAndNormalizeIdentityMetadata(input, now);
+  if (!normalized.ok) {
+    return { ok: false, status: 400, code: 'INVALID_IDENTITY_INPUT', error: normalized.error };
+  }
+
+  let hmacSecret: string;
+  try {
+    hmacSecret = getHmacSecret(deps);
+  } catch {
+    return {
+      ok: false,
+      status: 503,
+      code: 'IDENTITY_HASHING_NOT_CONFIGURED',
+      error: 'Identity verification service is not fully configured right now.'
+    };
+  }
+
+  const {
+    documentType,
+    legalFullName,
+    dateOfBirth,
+    documentCountry,
+    normalizedDocumentNumber,
+    documentNumberLast4
+  } = normalized.data;
+  const documentNumberHash = hashDocumentNumber(
+    hmacSecret,
+    documentCountry,
+    documentType,
+    normalizedDocumentNumber
+  );
+
+  const existing = queryOne<IdentityVerificationDbRow>(
+    db,
+    `SELECT * FROM identity_verifications WHERE user_id = ?`,
+    [userId]
+  );
+
+  if (existing?.status === 'APPROVED') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'IDENTITY_ALREADY_APPROVED',
+      error: 'Your identity verification is already approved and cannot be modified.'
+    };
+  }
+  const draftDeadlineCheck = checkOnboardingDeadlineForIdentityWrite(elig.user, now);
+  if (!draftDeadlineCheck.ok) {
+    return draftDeadlineCheck;
+  }
+  if (existing?.status === 'PENDING_REVIEW') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'IDENTITY_UNDER_REVIEW',
+      error: 'Your identity verification is currently under review and cannot be modified.'
+    };
+  }
+  if (
+    existing &&
+    (existing.status === 'REJECTED' || existing.status === 'RESUBMISSION_REQUIRED') &&
+    !canResubmitIdentityVerification(existing.status, Number(existing.resubmission_count), Number(existing.max_resubmissions))
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'RESUBMISSION_LIMIT_REACHED',
+      error: 'You have reached the maximum number of identity verification resubmissions (5).'
+    };
+  }
+
+  if (findDuplicateDocumentHash(db, userId, documentNumberHash)) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'DUPLICATE_CNIC',
+      error: DUPLICATE_CNIC_ERROR_MESSAGE
+    };
+  }
+
+  try {
+    const saved = runTransaction<IdentityVerificationDbRow>(db, () => {
+      if (!existing) {
+        const id = `idver_${crypto.randomBytes(12).toString('hex')}`;
+        runStmt(
+          db,
+          `INSERT INTO identity_verifications (
+            id, user_id, status, document_type, legal_full_name, date_of_birth,
+            document_country, document_number_hash, document_number_last4,
+            resubmission_count, max_resubmissions, created_at, updated_at
+          ) VALUES (?, ?, 'NOT_STARTED', ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+          [
+            id,
+            userId,
+            documentType,
+            legalFullName,
+            dateOfBirth,
+            documentCountry,
+            documentNumberHash,
+            documentNumberLast4,
+            IDENTITY_MAX_RESUBMISSIONS,
+            nowIso,
+            nowIso
+          ]
+        );
+      } else {
+        runStmt(
+          db,
+          `UPDATE identity_verifications
+           SET document_type = ?,
+               legal_full_name = ?,
+               date_of_birth = ?,
+               document_country = ?,
+               document_number_hash = ?,
+               document_number_last4 = ?,
+               updated_at = ?
+           WHERE id = ? AND user_id = ? AND status != 'APPROVED' AND status != 'PENDING_REVIEW'`,
+          [
+            documentType,
+            legalFullName,
+            dateOfBirth,
+            documentCountry,
+            documentNumberHash,
+            documentNumberLast4,
+            nowIso,
+            existing.id,
+            userId
+          ]
+        );
+      }
+
+      const row = queryOne<IdentityVerificationDbRow>(
+        db,
+        `SELECT * FROM identity_verifications WHERE user_id = ?`,
+        [userId]
+      );
+      if (!row) {
+        throw new Error('Failed to save identity verification draft.');
+      }
+      return row;
+    });
+
+    const req = getIdentityDocumentKindRequirement(saved.document_type);
+    return {
+      ok: true,
+      status: existing ? 200 : 201,
+      data: {
+        verification: mapVerificationPublic(saved),
+        requiredDocuments: {
+          documentType: saved.document_type,
+          requiredKinds: [...req.required],
+          optionalKinds: [...req.optional]
+        },
+        resubmission: buildResubmissionInfo(
+          saved.status,
+          Number(saved.resubmission_count),
+          Number(saved.max_resubmissions)
+        )
+      }
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (/UNIQUE constraint/i.test(msg) && /document_number_hash/i.test(msg)) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'DUPLICATE_CNIC',
+        error: DUPLICATE_CNIC_ERROR_MESSAGE
+      };
+    }
+    return {
+      ok: false,
+      status: 500,
+      code: 'IDENTITY_DRAFT_FAILED',
+      error: 'Unable to save identity verification details right now.'
+    };
+  }
+}
+
+// =============================================================================
+// Document Upload, Deletion, and Owner-Only Access
+// =============================================================================
+
+export async function uploadWorkerIdentityDocument(params: {
+  db: Database;
+  userId: string;
+  kindRaw: unknown;
+  documentTypeRaw?: unknown;
+  replace?: boolean;
+  file: IdentityImageValidationInput;
+  deps?: IdentityVerificationDeps;
+}): Promise<IdentityApiResult<{ document: PublicIdentityDocumentSummary }>> {
+  const elig = checkIdentityVerificationEligibility(params.db, params.userId);
+  if (!elig.ok) {
+    return { ok: false, status: elig.status, code: elig.code, error: elig.error };
+  }
+
+  const verifRow = queryOne<IdentityVerificationDbRow>(
+    params.db,
+    `SELECT * FROM identity_verifications WHERE user_id = ?`,
+    [params.userId]
+  );
+  if (!verifRow) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'DRAFT_REQUIRED',
+      error: 'Save your identity details before uploading documents.'
+    };
+  }
+  if (verifRow.status === 'APPROVED') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'IDENTITY_ALREADY_APPROVED',
+      error: 'Your identity verification is already approved and documents cannot be changed.'
+    };
+  }
+  const uploadDeadlineCheck = checkOnboardingDeadlineForIdentityWrite(elig.user, getNow(params.deps));
+  if (!uploadDeadlineCheck.ok) {
+    return uploadDeadlineCheck;
+  }
+  if (verifRow.status === 'PENDING_REVIEW') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'IDENTITY_UNDER_REVIEW',
+      error: 'Your identity verification is currently under review and documents cannot be changed.'
+    };
+  }
+  if (
+    (verifRow.status === 'REJECTED' || verifRow.status === 'RESUBMISSION_REQUIRED') &&
+    !canResubmitIdentityVerification(
+      verifRow.status,
+      Number(verifRow.resubmission_count),
+      Number(verifRow.max_resubmissions)
+    )
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'RESUBMISSION_LIMIT_REACHED',
+      error: 'You have reached the maximum number of identity verification resubmissions (5).'
+    };
+  }
+
+  if (typeof params.documentTypeRaw === 'string' && params.documentTypeRaw.trim()) {
+    const suppliedType = params.documentTypeRaw.trim().toUpperCase();
+    if (suppliedType !== verifRow.document_type) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'DOCUMENT_TYPE_MISMATCH',
+        error: 'Uploaded document type does not match your saved verification document type.'
+      };
+    }
+  }
+
+  const kindStr = typeof params.kindRaw === 'string' ? params.kindRaw.trim().toUpperCase() : '';
+  if (!IDENTITY_ALLOWED_KINDS.includes(kindStr as IdentityDocumentKind)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_DOCUMENT_KIND',
+      error: 'Select a valid document image category.'
+    };
+  }
+  const kind = kindStr as IdentityDocumentKind;
+
+  const req = getIdentityDocumentKindRequirement(verifRow.document_type);
+  const allowedKinds = new Set<IdentityDocumentKind>([...req.required, ...req.optional]);
+  if (!allowedKinds.has(kind)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'DOCUMENT_KIND_NOT_ALLOWED',
+      error: `${kind} is not accepted for document type ${verifRow.document_type}.`
+    };
+  }
+
+  const existingSameKind = queryOne<IdentityDocumentDbRow>(
+    params.db,
+    `SELECT * FROM identity_documents
+     WHERE verification_id = ? AND user_id = ? AND kind = ?`,
+    [verifRow.id, params.userId, kind]
+  );
+
+  if (existingSameKind && !params.replace) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'DUPLICATE_DOCUMENT_KIND',
+      error: `A ${kind} image has already been uploaded. Set replace=true to replace it.`
+    };
+  }
+
+  let storage: IdentityDocumentStorageAdapter;
+  try {
+    storage = getStorage(params.deps);
+  } catch (err) {
+    return {
+      ok: false,
+      status: 503,
+      code: err instanceof IdentityStorageError ? err.code : 'STORAGE_NOT_CONFIGURED',
+      error: 'Identity document storage is not configured right now.'
+    };
+  }
+
+  try {
+    const storedResult = await storeIdentityDocumentWithMetadata({
+      db: params.db,
+      storage,
+      upload: params.file,
+      verificationId: verifRow.id,
+      userId: params.userId,
+      kind,
+      now: getNow(params.deps)
+    });
+
+    if (existingSameKind && params.replace) {
+      runStmt(
+        params.db,
+        `DELETE FROM identity_documents WHERE id = ? AND user_id = ?`,
+        [existingSameKind.id, params.userId]
+      );
+      try {
+        await storage.deleteObject(existingSameKind.storage_key);
+      } catch {
+        // Best-effort cleanup of replaced encrypted file
+      }
+    }
+
+    return {
+      ok: true,
+      status: 201,
+      data: {
+        document: {
+          id: storedResult.metadata.id,
+          kind: storedResult.metadata.kind,
+          mimeType: storedResult.metadata.mimeType,
+          byteSize: storedResult.metadata.byteSize,
+          encrypted: storedResult.metadata.encrypted,
+          createdAt: storedResult.metadata.createdAt
+        }
+      }
+    };
+  } catch (err) {
+    if (err instanceof IdentityStorageError) {
+      const statusMap: Record<string, 400 | 413 | 500 | 503> = {
+        EMPTY_FILE: 400,
+        INVALID_FILE: 400,
+        FILE_TOO_LARGE: 413,
+        UNSUPPORTED_FORMAT: 400,
+        MIME_MISMATCH: 400,
+        EXTENSION_MISMATCH: 400,
+        MALFORMED_IMAGE: 400,
+        IMAGE_DIMENSIONS_INVALID: 400,
+        IMAGE_QUALITY_REJECTED: 400,
+        INVALID_ENCRYPTION_KEY: 503,
+        UNSAFE_STORAGE_DIR: 503
+      };
+      return {
+        ok: false,
+        status: statusMap[err.code] ?? 500,
+        code: err.code,
+        error: err.message
+      };
+    }
+    return {
+      ok: false,
+      status: 500,
+      code: 'UPLOAD_FAILED',
+      error: 'Unable to store identity document right now.'
+    };
+  }
+}
+
+export async function deleteWorkerIdentityDocument(
+  db: Database,
+  userId: string,
+  documentId: string,
+  deps?: IdentityVerificationDeps
+): Promise<IdentityApiResult<{ deleted: true; documentId: string }>> {
+  const elig = checkIdentityVerificationEligibility(db, userId);
+  if (!elig.ok) {
+    return { ok: false, status: elig.status, code: elig.code, error: elig.error };
+  }
+
+  const doc = queryOne<IdentityDocumentDbRow>(
+    db,
+    `SELECT * FROM identity_documents WHERE id = ?`,
+    [documentId]
+  );
+  if (!doc) {
+    return { ok: false, status: 404, code: 'DOCUMENT_NOT_FOUND', error: 'Document not found.' };
+  }
+  if (doc.user_id !== userId) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'FORBIDDEN_DOCUMENT_ACCESS',
+      error: 'You do not have permission to access this document.'
+    };
+  }
+
+  const verif = queryOne<IdentityVerificationDbRow>(
+    db,
+    `SELECT * FROM identity_verifications WHERE id = ? AND user_id = ?`,
+    [doc.verification_id, userId]
+  );
+  if (!verif || verif.status === 'APPROVED' || verif.status === 'PENDING_REVIEW') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'DOCUMENT_LOCKED',
+      error: 'Documents cannot be deleted while verification is under review or approved.'
+    };
+  }
+  const deleteDeadlineCheck = checkOnboardingDeadlineForIdentityWrite(elig.user, getNow(deps));
+  if (!deleteDeadlineCheck.ok) {
+    return deleteDeadlineCheck;
+  }
+
+  let storage: IdentityDocumentStorageAdapter;
+  try {
+    storage = getStorage(deps);
+  } catch {
+    return {
+      ok: false,
+      status: 503,
+      code: 'STORAGE_NOT_CONFIGURED',
+      error: 'Identity document storage is not configured right now.'
+    };
+  }
+
+  runStmt(db, `DELETE FROM identity_documents WHERE id = ? AND user_id = ?`, [doc.id, userId]);
+  try {
+    await storage.deleteObject(doc.storage_key);
+  } catch {
+    // Metadata removed; ignore orphaned delete error to avoid false 500
+  }
+
+  return {
+    ok: true,
+    status: 200,
+    data: { deleted: true, documentId: doc.id }
+  };
+}
+
+export async function readWorkerOwnIdentityDocument(
+  db: Database,
+  userId: string,
+  documentId: string,
+  deps?: IdentityVerificationDeps
+): Promise<
+  | { ok: true; mimeType: IdentityDocumentMimeType; buffer: Buffer }
+  | { ok: false; status: 401 | 403 | 404 | 500 | 503; code: string; error: string }
+> {
+  const elig = checkIdentityVerificationEligibility(db, userId);
+  if (!elig.ok) {
+    return { ok: false, status: elig.status, code: elig.code, error: elig.error };
+  }
+
+  const doc = queryOne<IdentityDocumentDbRow>(
+    db,
+    `SELECT * FROM identity_documents WHERE id = ?`,
+    [documentId]
+  );
+  if (!doc) {
+    return { ok: false, status: 404, code: 'DOCUMENT_NOT_FOUND', error: 'Document not found.' };
+  }
+  if (doc.user_id !== userId) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'FORBIDDEN_DOCUMENT_ACCESS',
+      error: 'You do not have permission to access this document.'
+    };
+  }
+
+  try {
+    const storage = getStorage(deps);
+    const buffer = await storage.getDecrypted(doc.storage_key);
+    return { ok: true, mimeType: doc.mime_type, buffer };
+  } catch (err) {
+    if (err instanceof IdentityStorageError && err.code === 'FILE_NOT_FOUND') {
+      return { ok: false, status: 404, code: 'DOCUMENT_NOT_FOUND', error: 'Document not found.' };
+    }
+    return {
+      ok: false,
+      status: 500,
+      code: 'DOCUMENT_READ_FAILED',
+      error: 'Unable to retrieve identity document right now.'
+    };
+  }
+}
+
+// =============================================================================
+// Free/Local Automated Checks & Decision Engine
+// =============================================================================
+
+function normalizeCompareText(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+export async function runAutomatedIdentityChecks(params: {
+  db: Database;
+  userId: string;
+  documentType: IdentityDocumentType;
+  legalFullName: string;
+  dateOfBirth: string;
+  documentCountry: string;
+  documentNumberHash: string;
+  documentNumberLast4: string;
+  documents: Array<{
+    kind: IdentityDocumentKind;
+    mimeType: IdentityDocumentMimeType;
+    buffer: Buffer;
+  }>;
+  deps?: IdentityVerificationDeps;
+}): Promise<IdentityCheckResult[]> {
+  const checks: IdentityCheckResult[] = [];
+  const now = getNow(params.deps);
+
+  // 1. Document type validation
+  const docTypeValid = IDENTITY_ALLOWED_DOCUMENT_TYPES.includes(params.documentType);
+  checks.push({
+    check: 'DOCUMENT_TYPE_VALIDATION',
+    outcome: docTypeValid ? 'PASS' : 'FAIL',
+    severity: 'BLOCKING',
+    reason: docTypeValid
+      ? `Document type ${params.documentType} is supported.`
+      : `Unsupported document type: ${params.documentType}.`
+  });
+
+  // 2. Required image presence
+  const presentKinds = params.documents.map((d) => d.kind);
+  const kindCheck = validateDocumentKindSet(params.documentType, presentKinds);
+  checks.push({
+    check: 'REQUIRED_IMAGES_PRESENT',
+    outcome: kindCheck.valid ? 'PASS' : 'FAIL',
+    severity: 'BLOCKING',
+    reason: kindCheck.valid
+      ? 'All required document images are present.'
+      : kindCheck.missingRequired.length > 0
+        ? `Missing required document images: ${kindCheck.missingRequired.join(', ')}.`
+        : `Disallowed document images attached: ${kindCheck.disallowedKinds.join(', ')}.`
+  });
+
+  // 3. Image quality & decoding validation on stored images
+  const qualityFailures: string[] = [];
+  for (const doc of params.documents) {
+    try {
+      await validateIdentityImage({
+        buffer: doc.buffer,
+        declaredMimeType: doc.mimeType,
+        requireDeclaredMimeType: true,
+        requireFileExtension: false
+      });
+    } catch (err) {
+      qualityFailures.push(
+        `${doc.kind}: ${err instanceof Error ? err.message : 'Invalid image'}`
+      );
+    }
+  }
+  checks.push({
+    check: 'IMAGE_QUALITY_VALIDATION',
+    outcome:
+      params.documents.length === 0
+        ? 'FAIL'
+        : qualityFailures.length === 0
+          ? 'PASS'
+          : 'FAIL',
+    severity: 'BLOCKING',
+    reason:
+      qualityFailures.length === 0 && params.documents.length > 0
+        ? 'All uploaded images passed format, decoding, dimension, and basic quality checks.'
+        : qualityFailures.join(' ') || 'No images provided.'
+  });
+
+  // 4. Duplicate CNIC / document registry check (retains deleted Worker hashes)
+  const registryDuplicate = queryOne<{ owner_user_id: string | null; status: string }>(
+    params.db,
+    `SELECT owner_user_id, status FROM identity_document_registry WHERE document_number_hash = ?`,
+    [params.documentNumberHash]
+  );
+  const isRegistryDup = Boolean(registryDuplicate && registryDuplicate.owner_user_id !== params.userId);
+  checks.push({
+    check: 'DUPLICATE_CNIC_REGISTRY_CHECK',
+    outcome: isRegistryDup ? 'FAIL' : 'PASS',
+    severity: 'BLOCKING',
+    reason: isRegistryDup
+      ? DUPLICATE_CNIC_ERROR_MESSAGE
+      : 'No duplicate government document hash found in registry.'
+  });
+
+  // 5. Existing Worker account duplicate check
+  const accountDuplicate = queryOne<{ user_id: string }>(
+    params.db,
+    `SELECT user_id FROM identity_verifications WHERE document_number_hash = ? AND user_id != ?`,
+    [params.documentNumberHash, params.userId]
+  );
+  checks.push({
+    check: 'EXISTING_ACCOUNT_DUPLICATE_CHECK',
+    outcome: accountDuplicate ? 'FAIL' : 'PASS',
+    severity: 'BLOCKING',
+    reason: accountDuplicate
+      ? DUPLICATE_CNIC_ERROR_MESSAGE
+      : 'No other Worker account uses this government document.'
+  });
+
+  // 6. Free/local OCR extraction (Tesseract.js running strictly locally with zero external network calls)
+  const ocrExtractor = params.deps?.ocrExtractor ?? getDefaultLocalOcrExtractor();
+  const frontOrDataPage = params.documents.find((d) =>
+    params.documentType === 'PASSPORT'
+      ? d.kind === 'DOCUMENT_DATA_PAGE'
+      : d.kind === 'DOCUMENT_FRONT'
+  );
+  const backImage = params.documents.find((d) => d.kind === 'DOCUMENT_BACK');
+
+  let ocrResult: LocalOcrResult;
+  if (!frontOrDataPage) {
+    ocrResult = { status: 'FAILED', reason: 'Primary document image missing for OCR.' };
+  } else {
+    try {
+      ocrResult = await ocrExtractor.extract({
+        documentType: params.documentType,
+        frontOrDataPage: frontOrDataPage.buffer,
+        backImage: backImage?.buffer
+      });
+    } catch {
+      ocrResult = { status: 'FAILED', reason: 'Local OCR extraction failed.' };
+    }
+  }
+
+  if (ocrResult.status === 'UNREADABLE') {
+    checks.push({
+      check: 'LOCAL_OCR_EXTRACTION',
+      outcome: 'FAIL',
+      severity: 'BLOCKING',
+      reason: ocrResult.reason
+    });
+  } else if (ocrResult.status === 'EXTRACTED') {
+    const missingCoreFields: string[] = [];
+    if (!ocrResult.fields.legalFullName || ocrResult.fields.legalFullName.trim().length < 2) {
+      missingCoreFields.push('legal full name');
+    }
+    if (!ocrResult.fields.dateOfBirth || !isValidCalendarDate(ocrResult.fields.dateOfBirth)) {
+      missingCoreFields.push('date of birth');
+    }
+    if (!ocrResult.fields.documentNumber || ocrResult.fields.documentNumber.trim().length < 4) {
+      missingCoreFields.push('document number');
+    }
+
+    if (missingCoreFields.length === 0) {
+      checks.push({
+        check: 'LOCAL_OCR_EXTRACTION',
+        outcome: 'PASS',
+        severity: 'ADVISORY',
+        reason: `OCR extraction completed via ${ocrResult.engine}. Note: OCR alone does not prove government authenticity.`
+      });
+    } else {
+      checks.push({
+        check: 'LOCAL_OCR_EXTRACTION',
+        outcome: 'INCONCLUSIVE',
+        severity: 'ADVISORY',
+        reason: `Local OCR could not confidently read ${missingCoreFields.join(', ')}; manual review is required.`
+      });
+    }
+  } else {
+    checks.push({
+      check: 'LOCAL_OCR_EXTRACTION',
+      outcome: 'INCONCLUSIVE',
+      severity: 'ADVISORY',
+      reason: ocrResult.reason
+    });
+  }
+
+  // 7. Expiry checking (when reliably extracted)
+  if (ocrResult.status === 'EXTRACTED' && ocrResult.fields.expiryDate) {
+    const expiry = ocrResult.fields.expiryDate.trim();
+    if (isValidCalendarDate(expiry)) {
+      const todayIso = now.toISOString().slice(0, 10);
+      const isExpired = expiry < todayIso;
+      checks.push({
+        check: 'DOCUMENT_EXPIRY_CHECK',
+        outcome: isExpired ? 'FAIL' : 'PASS',
+        severity: 'BLOCKING',
+        reason: isExpired
+          ? `The submitted identity document expired on ${expiry}. Please upload a valid, unexpired document.`
+          : 'Extracted document expiry date is in the future.'
+      });
+    } else {
+      checks.push({
+        check: 'DOCUMENT_EXPIRY_CHECK',
+        outcome: 'INCONCLUSIVE',
+        severity: 'ADVISORY',
+        reason: 'Extracted expiry date could not be parsed reliably; manual review required.'
+      });
+    }
+  } else {
+    checks.push({
+      check: 'DOCUMENT_EXPIRY_CHECK',
+      outcome: 'INCONCLUSIVE',
+      severity: 'ADVISORY',
+      reason: 'Document expiry date could not be reliably extracted; manual review required.'
+    });
+  }
+
+  // 8. Extracted vs submitted details comparison
+  if (ocrResult.status === 'EXTRACTED') {
+    const mismatches: string[] = [];
+    const fields = ocrResult.fields;
+    let comparedCount = 0;
+
+    if (fields.dateOfBirth && isValidCalendarDate(fields.dateOfBirth)) {
+      comparedCount += 1;
+      if (fields.dateOfBirth !== params.dateOfBirth) {
+        mismatches.push('date of birth');
+      }
+    }
+    if (fields.legalFullName && fields.legalFullName.trim().length >= 2) {
+      comparedCount += 1;
+      const submittedNorm = normalizeCompareText(params.legalFullName);
+      const extractedNorm = normalizeCompareText(fields.legalFullName);
+      if (submittedNorm !== extractedNorm) {
+        mismatches.push('legal full name');
+      }
+    }
+    if (fields.documentNumber && fields.documentNumber.trim().length >= 4) {
+      comparedCount += 1;
+      const cleanedExtracted = fields.documentNumber.replace(/[\s\-_.\/]+/g, '').toUpperCase();
+      if (!cleanedExtracted.endsWith(params.documentNumberLast4)) {
+        mismatches.push('document number');
+      }
+    }
+    if (fields.documentCountry && fields.documentCountry.trim().length >= 2) {
+      const submittedCountry = normalizeCountryCodeOrName(params.documentCountry);
+      const extractedCountry = normalizeCountryCodeOrName(fields.documentCountry);
+      if (submittedCountry && extractedCountry) {
+        comparedCount += 1;
+        if (submittedCountry !== extractedCountry) {
+          mismatches.push('issuing country');
+        }
+      }
+    }
+
+    if (mismatches.length > 0) {
+      checks.push({
+        check: 'EXTRACTED_DETAILS_COMPARISON',
+        outcome: 'FAIL',
+        severity: 'BLOCKING',
+        reason: `Extracted document details do not match submitted ${mismatches.join(', ')}.`
+      });
+    } else if (comparedCount > 0) {
+      checks.push({
+        check: 'EXTRACTED_DETAILS_COMPARISON',
+        outcome: 'PASS',
+        severity: 'ADVISORY',
+        reason: 'Available extracted fields matched submitted details. Manual or authoritative verification is still required.'
+      });
+    } else {
+      checks.push({
+        check: 'EXTRACTED_DETAILS_COMPARISON',
+        outcome: 'INCONCLUSIVE',
+        severity: 'ADVISORY',
+        reason: 'Insufficient OCR fields extracted to compare against submitted details.'
+      });
+    }
+  } else if (ocrResult.status === 'UNREADABLE') {
+    checks.push({
+      check: 'EXTRACTED_DETAILS_COMPARISON',
+      outcome: 'INCONCLUSIVE',
+      severity: 'ADVISORY',
+      reason: 'Detail comparison could not be completed because the document image was unreadable.'
+    });
+  } else {
+    checks.push({
+      check: 'EXTRACTED_DETAILS_COMPARISON',
+      outcome: 'INCONCLUSIVE',
+      severity: 'ADVISORY',
+      reason: 'Detail comparison unavailable without local OCR extraction; manual review required.'
+    });
+  }
+
+  // 9. Paid-provider checks (ALWAYS inactive — never make paid API calls or fake success)
+  const providerMessage =
+    'External paid verification provider is not configured. Manual Admin review is required.';
+  checks.push(
+    {
+      check: 'FACE_MATCH',
+      outcome: 'PROVIDER_NOT_CONFIGURED',
+      severity: 'ADVISORY',
+      reason: providerMessage
+    },
+    {
+      check: 'DUPLICATE_FACE_DETECTION',
+      outcome: 'PROVIDER_NOT_CONFIGURED',
+      severity: 'ADVISORY',
+      reason: providerMessage
+    },
+    {
+      check: 'LIVENESS_DETECTION',
+      outcome: 'PROVIDER_NOT_CONFIGURED',
+      severity: 'ADVISORY',
+      reason: providerMessage
+    },
+    {
+      check: 'DOCUMENT_AUTHENTICITY',
+      outcome: 'PROVIDER_NOT_CONFIGURED',
+      severity: 'ADVISORY',
+      reason: providerMessage
+    }
+  );
+
+  return checks;
+}
+
+/**
+ * Automatic Decision Engine:
+ * - Blocking FAIL (missing/malformed/expired/invalid/mismatch): RESUBMISSION_REQUIRED
+ *   (or REJECTED if the maximum of 5 resubmissions has been exhausted).
+ * - Any INCONCLUSIVE or PROVIDER_NOT_CONFIGURED check: PENDING_REVIEW.
+ * - APPROVED only when EVERY SINGLE check (including authenticity & biometrics) PASSes.
+ *   OCR and image quality alone can NEVER produce APPROVED.
+ */
+export function evaluateIdentityDecision(params: {
+  checks: readonly IdentityCheckResult[];
+  nextResubmissionCount: number;
+  maxResubmissions?: number;
+}): {
+  decision: Exclude<IdentityVerificationStatus, 'NOT_STARTED'>;
+  reason: string;
+} {
+  const maxResub = params.maxResubmissions ?? IDENTITY_MAX_RESUBMISSIONS;
+  const blockingFails = params.checks.filter(
+    (c) => c.severity === 'BLOCKING' && c.outcome === 'FAIL'
+  );
+
+  if (blockingFails.length > 0) {
+    const decision =
+      params.nextResubmissionCount >= maxResub ? 'REJECTED' : 'RESUBMISSION_REQUIRED';
+    return {
+      decision,
+      reason: blockingFails.map((c) => c.reason).join(' ')
+    };
+  }
+
+  const allPassed =
+    params.checks.length > 0 && params.checks.every((c) => c.outcome === 'PASS');
+  if (allPassed) {
+    return {
+      decision: 'APPROVED',
+      reason: 'All required automated and provider checks passed.'
+    };
+  }
+
+  return {
+    decision: 'PENDING_REVIEW',
+    reason:
+      'Your identity documents were received and passed initial checks. Because automated authenticity and biometric verification are not configured, your submission is pending manual Admin review.'
+  };
+}
+
+// =============================================================================
+// Identity Submission Workflow (JSON draft submit OR direct multipart submit)
+// =============================================================================
+
+export interface MultipartFileInput {
+  fieldName: string;
+  originalFileName: string;
+  declaredMimeType: string;
+  buffer: Buffer;
+}
+
+export async function submitWorkerIdentityVerification(params: {
+  db: Database;
+  userId: string;
+  metadataInput?: IdentityMetadataInput;
+  uploadedFiles?: MultipartFileInput[];
+  deps?: IdentityVerificationDeps;
+}): Promise<
+  IdentityApiResult<{
+    status: IdentityVerificationStatus;
+    decisionReason: string;
+    verification: IdentityVerification;
+    documents: PublicIdentityDocumentSummary[];
+    submissionNumber: number;
+    checks: IdentityCheckResult[];
+    resubmission: IdentityResubmissionInfo;
+    paidProviders: PaidProviderStatuses;
+  }>
+> {
+  const elig = checkIdentityVerificationEligibility(params.db, params.userId);
+  if (!elig.ok) {
+    return { ok: false, status: elig.status, code: elig.code, error: elig.error };
+  }
+
+  const now = getNow(params.deps);
+  const nowIso = now.toISOString();
+
+  const existing = queryOne<IdentityVerificationDbRow>(
+    params.db,
+    `SELECT * FROM identity_verifications WHERE user_id = ?`,
+    [params.userId]
+  );
+
+  if (existing?.status === 'APPROVED') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'IDENTITY_ALREADY_APPROVED',
+      error: 'Your identity verification is already approved and cannot be resubmitted.'
+    };
+  }
+  const submitDeadlineCheck = checkOnboardingDeadlineForIdentityWrite(elig.user, now);
+  if (!submitDeadlineCheck.ok) {
+    return submitDeadlineCheck;
+  }
+  if (existing?.status === 'PENDING_REVIEW') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'IDENTITY_UNDER_REVIEW',
+      error: 'Your identity verification is already pending review.'
+    };
+  }
+
+  const existingHistoryCount = existing
+    ? Number(
+        queryOne<{ c: number }>(
+          params.db,
+          `SELECT COUNT(*) AS c FROM identity_verification_history WHERE verification_id = ?`,
+          [existing.id]
+        )?.c ?? 0
+      )
+    : 0;
+
+  const isResubmission = existingHistoryCount > 0;
+  const currentResubCount = existing ? Number(existing.resubmission_count) : 0;
+  const maxResub = existing ? Number(existing.max_resubmissions) : IDENTITY_MAX_RESUBMISSIONS;
+
+  if (isResubmission && currentResubCount >= maxResub) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'RESUBMISSION_LIMIT_REACHED',
+      error: 'You have reached the maximum number of identity verification resubmissions (5).'
+    };
+  }
+
+  let documentType: IdentityDocumentType;
+  let legalFullName: string;
+  let dateOfBirth: string;
+  let documentCountry: string;
+  let documentNumberHash: string;
+  let documentNumberLast4: string;
+
+  if (params.metadataInput) {
+    const normalized = validateAndNormalizeIdentityMetadata(params.metadataInput, now);
+    if (!normalized.ok) {
+      return { ok: false, status: 400, code: 'INVALID_IDENTITY_INPUT', error: normalized.error };
+    }
+    let hmacSecret: string;
+    try {
+      hmacSecret = getHmacSecret(params.deps);
+    } catch {
+      return {
+        ok: false,
+        status: 503,
+        code: 'IDENTITY_HASHING_NOT_CONFIGURED',
+        error: 'Identity verification service is not fully configured right now.'
+      };
+    }
+
+    documentType = normalized.data.documentType;
+    legalFullName = normalized.data.legalFullName;
+    dateOfBirth = normalized.data.dateOfBirth;
+    documentCountry = normalized.data.documentCountry;
+    documentNumberLast4 = normalized.data.documentNumberLast4;
+    documentNumberHash = hashDocumentNumber(
+      hmacSecret,
+      documentCountry,
+      documentType,
+      normalized.data.normalizedDocumentNumber
+    );
+  } else if (existing) {
+    documentType = existing.document_type;
+    legalFullName = existing.legal_full_name;
+    dateOfBirth = existing.date_of_birth;
+    documentCountry = existing.document_country;
+    documentNumberHash = existing.document_number_hash;
+    documentNumberLast4 = existing.document_number_last4;
+  } else {
+    return {
+      ok: false,
+      status: 400,
+      code: 'IDENTITY_DETAILS_REQUIRED',
+      error: 'Provide your legal full name, date of birth, document country, document type, and document number.'
+    };
+  }
+
+  // Duplicate CNIC detection BEFORE storing any uploaded files
+  if (findDuplicateDocumentHash(params.db, params.userId, documentNumberHash)) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'DUPLICATE_CNIC',
+      error: DUPLICATE_CNIC_ERROR_MESSAGE
+    };
+  }
+
+  // If direct multipart upload files were passed, validate them BEFORE touching storage/DB
+  const inlineFiles = params.uploadedFiles ?? [];
+  const reqKinds = getIdentityDocumentKindRequirement(documentType);
+  const allowedKinds = new Set<IdentityDocumentKind>([...reqKinds.required, ...reqKinds.optional]);
+  const validatedInlineFiles: Array<{
+    kind: IdentityDocumentKind;
+    mimeType: IdentityDocumentMimeType;
+    buffer: Buffer;
+    originalFileName: string;
+  }> = [];
+
+  if (inlineFiles.length > 0) {
+    const seenKinds = new Set<IdentityDocumentKind>();
+    for (const f of inlineFiles) {
+      const kindStr = f.fieldName.trim().toUpperCase();
+      if (!IDENTITY_ALLOWED_KINDS.includes(kindStr as IdentityDocumentKind)) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'INVALID_DOCUMENT_KIND',
+          error: `Unexpected document upload field: ${f.fieldName}.`
+        };
+      }
+      const kind = kindStr as IdentityDocumentKind;
+      if (!allowedKinds.has(kind)) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'DOCUMENT_KIND_NOT_ALLOWED',
+          error: `${kind} is not accepted for document type ${documentType}.`
+        };
+      }
+      if (seenKinds.has(kind)) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'DUPLICATE_DOCUMENT_KIND',
+          error: `Duplicate ${kind} image in submission.`
+        };
+      }
+      seenKinds.add(kind);
+
+      try {
+        const validImg = await validateIdentityImage({
+          buffer: f.buffer,
+          declaredMimeType: f.declaredMimeType,
+          originalFileName: f.originalFileName,
+          requireDeclaredMimeType: true,
+          requireFileExtension: true
+        });
+        validatedInlineFiles.push({
+          kind,
+          mimeType: validImg.detectedMimeType,
+          buffer: validImg.buffer,
+          originalFileName: f.originalFileName
+        });
+      } catch (err) {
+        if (err instanceof IdentityStorageError) {
+          return {
+            ok: false,
+            status: err.code === 'FILE_TOO_LARGE' ? 413 : 400,
+            code: err.code,
+            error: err.message
+          };
+        }
+        return {
+          ok: false,
+          status: 400,
+          code: 'INVALID_IMAGE',
+          error: 'One or more uploaded document images are invalid.'
+        };
+      }
+    }
+  }
+
+  let storage: IdentityDocumentStorageAdapter;
+  try {
+    storage = getStorage(params.deps);
+  } catch (err) {
+    return {
+      ok: false,
+      status: 503,
+      code: err instanceof IdentityStorageError ? err.code : 'STORAGE_NOT_CONFIGURED',
+      error: 'Identity document storage is not configured right now.'
+    };
+  }
+
+  // Gather existing draft documents (when submitting via JSON or mixing with inline files)
+  const existingDocRows = existing
+    ? queryAll<IdentityDocumentDbRow>(
+        params.db,
+        `SELECT * FROM identity_documents WHERE verification_id = ? AND user_id = ?`,
+        [existing.id, params.userId]
+      )
+    : [];
+
+  const inlineKinds = new Set(validatedInlineFiles.map((f) => f.kind));
+  const combinedKinds = [
+    ...validatedInlineFiles.map((f) => f.kind),
+    ...existingDocRows.filter((d) => !inlineKinds.has(d.kind)).map((d) => d.kind)
+  ];
+  const kindSetCheck = validateDocumentKindSet(documentType, combinedKinds);
+  if (!kindSetCheck.valid) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'MISSING_REQUIRED_DOCUMENTS',
+      error:
+        kindSetCheck.missingRequired.length > 0
+          ? `Missing required document images: ${kindSetCheck.missingRequired.join(', ')}.`
+          : `Disallowed document images attached: ${kindSetCheck.disallowedKinds.join(', ')}.`,
+      details: {
+        missingRequired: kindSetCheck.missingRequired,
+        disallowedKinds: kindSetCheck.disallowedKinds
+      }
+    };
+  }
+
+  // Decrypt any previously uploaded draft images so automated checks inspect the full set
+  const docsForChecks: Array<{
+    kind: IdentityDocumentKind;
+    mimeType: IdentityDocumentMimeType;
+    buffer: Buffer;
+  }> = validatedInlineFiles.map((f) => ({
+    kind: f.kind,
+    mimeType: f.mimeType,
+    buffer: f.buffer
+  }));
+
+  for (const row of existingDocRows) {
+    if (inlineKinds.has(row.kind)) continue;
+    try {
+      const decrypted = await storage.getDecrypted(row.storage_key);
+      docsForChecks.push({ kind: row.kind, mimeType: row.mime_type, buffer: decrypted });
+    } catch {
+      return {
+        ok: false,
+        status: 500,
+        code: 'STORED_DOCUMENT_UNREADABLE',
+        error: 'A previously uploaded document could not be read. Please re-upload it.'
+      };
+    }
+  }
+
+  // Run free/local automated checks & decision engine
+  const nextResubmissionCount = isResubmission ? currentResubCount + 1 : 0;
+  const submissionNumber = isResubmission ? nextResubmissionCount : 0;
+
+  const checks = await runAutomatedIdentityChecks({
+    db: params.db,
+    userId: params.userId,
+    documentType,
+    legalFullName,
+    dateOfBirth,
+    documentCountry,
+    documentNumberHash,
+    documentNumberLast4,
+    documents: docsForChecks,
+    deps: params.deps
+  });
+
+  const { decision, reason } = evaluateIdentityDecision({
+    checks,
+    nextResubmissionCount,
+    maxResubmissions: maxResub
+  });
+
+  // Track newly written encrypted objects so we can delete ALL of them if DB commit fails
+  const newlyStoredKeys: string[] = [];
+  const replacedOldKeys: string[] = [];
+  const verificationId = existing?.id ?? `idver_${crypto.randomBytes(12).toString('hex')}`;
+
+  try {
+    const encryptedBatch: Array<{
+      kind: IdentityDocumentKind;
+      mimeType: IdentityDocumentMimeType;
+      storageKey: string;
+      byteSize: number;
+      sha256Checksum: string;
+      createdAt: string;
+    }> = [];
+
+    for (const file of validatedInlineFiles) {
+      const stored = await storage.putEncrypted({
+        plaintext: file.buffer,
+        now
+      });
+      newlyStoredKeys.push(stored.storageKey);
+      encryptedBatch.push({
+        kind: file.kind,
+        mimeType: file.mimeType,
+        storageKey: stored.storageKey,
+        byteSize: stored.byteSize,
+        sha256Checksum: stored.sha256Checksum,
+        createdAt: stored.createdAt
+      });
+    }
+
+    const committed = runTransaction<{
+      verification: IdentityVerificationDbRow;
+      documents: IdentityDocumentDbRow[];
+    }>(params.db, () => {
+      // Re-check duplicate inside transaction
+      if (findDuplicateDocumentHash(params.db, params.userId, documentNumberHash)) {
+        const dupErr = new Error(DUPLICATE_CNIC_ERROR_MESSAGE);
+        (dupErr as { code?: string }).code = 'DUPLICATE_CNIC';
+        throw dupErr;
+      }
+
+      if (!existing) {
+        runStmt(
+          params.db,
+          `INSERT INTO identity_verifications (
+            id, user_id, status, document_type, legal_full_name, date_of_birth,
+            document_country, document_number_hash, document_number_last4,
+            resubmission_count, max_resubmissions, review_reason,
+            submitted_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            verificationId,
+            params.userId,
+            decision,
+            documentType,
+            legalFullName,
+            dateOfBirth,
+            documentCountry,
+            documentNumberHash,
+            documentNumberLast4,
+            nextResubmissionCount,
+            maxResub,
+            reason,
+            nowIso,
+            nowIso,
+            nowIso
+          ]
+        );
+      } else {
+        runStmt(
+          params.db,
+          `UPDATE identity_verifications
+           SET status = ?,
+               document_type = ?,
+               legal_full_name = ?,
+               date_of_birth = ?,
+               document_country = ?,
+               document_number_hash = ?,
+               document_number_last4 = ?,
+               resubmission_count = ?,
+               review_reason = ?,
+               submitted_at = ?,
+               updated_at = ?
+           WHERE id = ? AND user_id = ? AND status != 'APPROVED'`,
+          [
+            decision,
+            documentType,
+            legalFullName,
+            dateOfBirth,
+            documentCountry,
+            documentNumberHash,
+            documentNumberLast4,
+            nextResubmissionCount,
+            reason,
+            nowIso,
+            nowIso,
+            verificationId,
+            params.userId
+          ]
+        );
+      }
+
+      // Register/update duplicate-prevention HMAC registry entry (retained after deletion)
+      const existingReg = queryOne<{ id: string; owner_user_id: string | null }>(
+        params.db,
+        `SELECT id, owner_user_id FROM identity_document_registry WHERE document_number_hash = ?`,
+        [documentNumberHash]
+      );
+      if (!existingReg) {
+        runStmt(
+          params.db,
+          `INSERT INTO identity_document_registry (
+            id, document_number_hash, document_type, document_country,
+            owner_user_id, status, first_registered_at, last_seen_at
+          ) VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`,
+          [
+            `idreg_${crypto.randomBytes(12).toString('hex')}`,
+            documentNumberHash,
+            documentType,
+            documentCountry,
+            params.userId,
+            nowIso,
+            nowIso
+          ]
+        );
+      } else if (existingReg.owner_user_id === params.userId) {
+        runStmt(
+          params.db,
+          `UPDATE identity_document_registry
+           SET document_type = ?, document_country = ?, last_seen_at = ?
+           WHERE id = ?`,
+          [documentType, documentCountry, nowIso, existingReg.id]
+        );
+      }
+
+      // Persist newly uploaded encrypted document metadata & replace older docs of same kind
+      for (const item of encryptedBatch) {
+        const oldSame = queryOne<{ id: string; storage_key: string }>(
+          params.db,
+          `SELECT id, storage_key FROM identity_documents
+           WHERE verification_id = ? AND user_id = ? AND kind = ?`,
+          [verificationId, params.userId, item.kind]
+        );
+        if (oldSame) {
+          replacedOldKeys.push(oldSame.storage_key);
+          runStmt(params.db, `DELETE FROM identity_documents WHERE id = ?`, [oldSame.id]);
+        }
+        runStmt(
+          params.db,
+          `INSERT INTO identity_documents (
+            id, verification_id, user_id, kind, storage_key, mime_type,
+            byte_size, sha256_checksum, encrypted, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+          [
+            `idoc_${crypto.randomBytes(12).toString('hex')}`,
+            verificationId,
+            params.userId,
+            item.kind,
+            item.storageKey,
+            item.mimeType,
+            item.byteSize,
+            item.sha256Checksum,
+            item.createdAt
+          ]
+        );
+      }
+
+      // Insert submission history row
+      runStmt(
+        params.db,
+        `INSERT INTO identity_verification_history (
+          id, verification_id, user_id, submission_number, document_type,
+          document_number_last4, status, review_reason, submitted_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          `idhist_${crypto.randomBytes(12).toString('hex')}`,
+          verificationId,
+          params.userId,
+          submissionNumber,
+          documentType,
+          documentNumberLast4,
+          decision,
+          reason,
+          nowIso,
+          nowIso
+        ]
+      );
+
+      // Persist non-sensitive automated check outcomes
+      for (const check of checks) {
+        runStmt(
+          params.db,
+          `INSERT INTO identity_verification_checks (
+            id, verification_id, user_id, submission_number,
+            check_name, outcome, severity, reason, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            `idchk_${crypto.randomBytes(12).toString('hex')}`,
+            verificationId,
+            params.userId,
+            submissionNumber,
+            check.check,
+            check.outcome,
+            check.severity,
+            check.reason,
+            nowIso
+          ]
+        );
+      }
+
+      // Keep users.identity_verification_status in sync (DB trigger protects APPROVED)
+      runStmt(
+        params.db,
+        `UPDATE users SET identity_verification_status = ?, updated_at = ? WHERE id = ?`,
+        [decision, nowIso, params.userId]
+      );
+
+      const finalVerif = queryOne<IdentityVerificationDbRow>(
+        params.db,
+        `SELECT * FROM identity_verifications WHERE id = ?`,
+        [verificationId]
+      );
+      if (!finalVerif) {
+        throw new Error('Failed to load committed identity verification.');
+      }
+      const finalDocs = queryAll<IdentityDocumentDbRow>(
+        params.db,
+        `SELECT * FROM identity_documents WHERE verification_id = ? AND user_id = ? ORDER BY created_at ASC`,
+        [verificationId, params.userId]
+      );
+      return { verification: finalVerif, documents: finalDocs };
+    });
+
+    // Clean up replaced old encrypted files strictly AFTER DB commit succeeds
+    for (const oldKey of replacedOldKeys) {
+      try {
+        await storage.deleteObject(oldKey);
+      } catch {
+        // Best-effort cleanup
+      }
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        status: committed.verification.status,
+        decisionReason: reason,
+        verification: mapVerificationPublic(committed.verification),
+        documents: committed.documents.map(mapDocumentPublic),
+        submissionNumber,
+        checks,
+        resubmission: buildResubmissionInfo(
+          committed.verification.status,
+          Number(committed.verification.resubmission_count),
+          Number(committed.verification.max_resubmissions)
+        ),
+        paidProviders: getInactivePaidProviderStatuses()
+      }
+    };
+  } catch (err) {
+    // Delete EVERY newly written encrypted file if the DB transaction failed
+    for (const newKey of newlyStoredKeys) {
+      try {
+        await storage.deleteObject(newKey);
+      } catch {
+        // Preserve original error
+      }
+    }
+
+    const code = (err as { code?: string })?.code;
+    const msg = err instanceof Error ? err.message : '';
+    if (
+      code === 'DUPLICATE_CNIC' ||
+      (/UNIQUE constraint/i.test(msg) && /document_number_hash/i.test(msg))
+    ) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'DUPLICATE_CNIC',
+        error: DUPLICATE_CNIC_ERROR_MESSAGE
+      };
+    }
+
+    return {
+      ok: false,
+      status: 500,
+      code: 'IDENTITY_SUBMIT_FAILED',
+      error: 'Unable to submit identity verification right now.'
+    };
+  }
+}
+
+// =============================================================================
+// Strict Multipart Request Parser (busboy, zero disk temp files)
+// =============================================================================
+
+export interface ParsedIdentityMultipart {
+  fields: Record<string, string>;
+  files: MultipartFileInput[];
+}
+
+export class MultipartValidationError extends Error {
+  readonly status: 400 | 413;
+  readonly code: string;
+  constructor(status: 400 | 413, code: string, message: string) {
+    super(message);
+    this.name = 'MultipartValidationError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function parseIdentityMultipartRequest(
+  req: Request,
+  options: {
+    maxFiles: number;
+    maxTotalBytes: number;
+    maxFileSizeBytes?: number;
+    allowedFileFields?: readonly string[];
+  }
+): Promise<ParsedIdentityMultipart> {
+  const maxFileSizeBytes = options.maxFileSizeBytes ?? IDENTITY_MAX_FILE_SIZE_BYTES;
+  const contentType = String(req.headers['content-type'] || '');
+  if (!/^multipart\/form-data\s*;/i.test(contentType)) {
+    return Promise.reject(
+      new MultipartValidationError(
+        400,
+        'INVALID_CONTENT_TYPE',
+        'Expected multipart/form-data request.'
+      )
+    );
+  }
+
+  const contentLengthHeader = req.headers['content-length'];
+  if (typeof contentLengthHeader === 'string') {
+    const contentLength = Number(contentLengthHeader);
+    if (Number.isFinite(contentLength) && contentLength > options.maxTotalBytes) {
+      return Promise.reject(
+        new MultipartValidationError(
+          413,
+          'PAYLOAD_TOO_LARGE',
+          'Upload request exceeds maximum allowed total size.'
+        )
+      );
+    }
+  }
+
+  return new Promise<ParsedIdentityMultipart>((resolve, reject) => {
+    let settled = false;
+    let totalBytes = 0;
+    const fields: Record<string, string> = {};
+    const files: MultipartFileInput[] = [];
+    const seenFileFields = new Set<string>();
+
+    const fail = (err: MultipartValidationError) => {
+      if (settled) return;
+      settled = true;
+      try {
+        req.unpipe(bb);
+      } catch {
+        // Ignore unpipe failure
+      }
+      reject(err);
+    };
+
+    let bb: Busboy.Busboy;
+    try {
+      bb = Busboy({
+        headers: req.headers,
+        limits: {
+          files: options.maxFiles,
+          fileSize: maxFileSizeBytes,
+          fields: IDENTITY_MAX_MULTIPART_FIELDS,
+          fieldSize: IDENTITY_MAX_MULTIPART_FIELD_BYTES,
+          parts: options.maxFiles + IDENTITY_MAX_MULTIPART_FIELDS
+        }
+      });
+    } catch {
+      reject(
+        new MultipartValidationError(400, 'INVALID_MULTIPART', 'Invalid multipart request headers.')
+      );
+      return;
+    }
+
+    req.on('data', (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes > options.maxTotalBytes) {
+        fail(
+          new MultipartValidationError(
+            413,
+            'PAYLOAD_TOO_LARGE',
+            'Upload request exceeds maximum allowed total size.'
+          )
+        );
+      }
+    });
+
+    bb.on('field', (fieldName, value, info) => {
+      if (info.valueTruncated || info.nameTruncated) {
+        fail(
+          new MultipartValidationError(400, 'FIELD_TOO_LARGE', 'Form field exceeds maximum length.')
+        );
+        return;
+      }
+      if (FORBIDDEN_CLIENT_FIELDS.has(fieldName.trim().toLowerCase())) {
+        fail(
+          new MultipartValidationError(
+            400,
+            'UNEXPECTED_FIELD',
+            'Client-supplied internal or storage fields are not permitted.'
+          )
+        );
+        return;
+      }
+      fields[fieldName] = value;
+    });
+
+    bb.on('file', (fieldName, fileStream, info) => {
+      const normalizedField = fieldName.trim();
+      if (FORBIDDEN_CLIENT_FIELDS.has(normalizedField.toLowerCase())) {
+        fileStream.resume();
+        fail(
+          new MultipartValidationError(
+            400,
+            'UNEXPECTED_FIELD',
+            'Client-supplied internal or storage fields are not permitted.'
+          )
+        );
+        return;
+      }
+      if (
+        options.allowedFileFields &&
+        !options.allowedFileFields.includes(normalizedField)
+      ) {
+        fileStream.resume();
+        fail(
+          new MultipartValidationError(
+            400,
+            'INVALID_DOCUMENT_KIND',
+            `Unexpected file field: ${normalizedField}.`
+          )
+        );
+        return;
+      }
+      if (seenFileFields.has(normalizedField.toUpperCase())) {
+        fileStream.resume();
+        fail(
+          new MultipartValidationError(
+            400,
+            'DUPLICATE_DOCUMENT_KIND',
+            `Duplicate file uploaded for ${normalizedField}.`
+          )
+        );
+        return;
+      }
+      seenFileFields.add(normalizedField.toUpperCase());
+
+      const chunks: Buffer[] = [];
+      let truncated = false;
+
+      fileStream.on('data', (data: Buffer) => {
+        if (!settled) {
+          chunks.push(data);
+        }
+      });
+
+      fileStream.on('limit', () => {
+        truncated = true;
+        fileStream.resume();
+        fail(
+          new MultipartValidationError(
+            413,
+            'FILE_TOO_LARGE',
+            `Each image must not exceed ${Math.round(maxFileSizeBytes / (1024 * 1024))} MB.`
+          )
+        );
+      });
+
+      fileStream.on('end', () => {
+        if (settled || truncated) return;
+        files.push({
+          fieldName: normalizedField,
+          originalFileName: info.filename || '',
+          declaredMimeType: info.mimeType || '',
+          buffer: Buffer.concat(chunks)
+        });
+      });
+    });
+
+    bb.on('filesLimit', () => {
+      fail(
+        new MultipartValidationError(
+          400,
+          'TOO_MANY_FILES',
+          `A maximum of ${options.maxFiles} files may be uploaded per request.`
+        )
+      );
+    });
+
+    bb.on('fieldsLimit', () => {
+      fail(
+        new MultipartValidationError(400, 'TOO_MANY_FIELDS', 'Too many form fields provided.')
+      );
+    });
+
+    bb.on('partsLimit', () => {
+      fail(
+        new MultipartValidationError(400, 'TOO_MANY_PARTS', 'Too many multipart parts provided.')
+      );
+    });
+
+    bb.on('error', () => {
+      fail(new MultipartValidationError(400, 'INVALID_MULTIPART', 'Malformed multipart request.'));
+    });
+
+    bb.on('finish', () => {
+      if (settled) return;
+      settled = true;
+      resolve({ fields, files });
+    });
+
+    req.pipe(bb);
+  });
+}

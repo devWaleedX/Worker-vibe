@@ -17,7 +17,10 @@ import {
 } from 'lucide-react';
 import {
   isWorkerDemoOnboardingPending,
+  isWorkerIdentityVerificationPending,
+  isWorkerOnboardingDeadlineExpired,
   isWorkerPhoneVerificationPending,
+  isWorkerProfessionalOnboardingPending,
   isWorkerRegistrationFeePending,
   useAuth
 } from '../context/AuthContext.tsx';
@@ -410,6 +413,33 @@ export function PaidProjectDetailPage() {
         'Demo fee completed (no real payment). Proposals stay locked until Identity Verification and onboarding are completed.',
         'info'
       );
+      return;
+    }
+    if (isWorkerOnboardingDeadlineExpired(user)) {
+      showToast(
+        'Your 30-day onboarding window has expired. Re-payment is required to resume onboarding and unlock proposals.',
+        'info'
+      );
+      navigate(
+        user.identityVerificationStatus === 'APPROVED'
+          ? '/onboarding'
+          : '/identity-verification'
+      );
+      return;
+    }
+    if (isWorkerIdentityVerificationPending(user)) {
+      showToast(
+        user.identityVerificationStatus === 'PENDING_REVIEW'
+          ? 'Your identity verification is pending review. Proposals stay locked until approval and onboarding.'
+          : 'Complete identity verification before sending project proposals.',
+        'info'
+      );
+      navigate('/identity-verification');
+      return;
+    }
+    if (isWorkerProfessionalOnboardingPending(user)) {
+      showToast('Complete Professional Onboarding before sending project proposals.', 'info');
+      navigate('/onboarding');
       return;
     }
     setSubmitting(true);

@@ -3,8 +3,10 @@ import { queryOne, runStmt, runTransaction } from './db.ts';
 import {
   REGISTRATION_FEE_AMOUNT_CENTS,
   REGISTRATION_FEE_CURRENCY,
+  computeOnboardingDeadlineIso,
   isRegistrationFeeExemptAccount,
   isRegistrationFeePaid,
+  type IdentityVerificationStatus,
   type RegistrationFeeCurrency,
   type RegistrationFeeMode,
   type RegistrationFeeStatus,
@@ -317,6 +319,190 @@ export function confirmRegistrationFeeDemo(
         updatedAt: nowIso,
         message:
           'DEMO mode confirmation recorded for the $1 USD registration fee. No real payment was made.'
+      }
+    };
+  });
+}
+
+export type RecordRealRegistrationFeePaymentResult =
+  | {
+      ok: true;
+      data: {
+        userId: string;
+        status: 'PAID';
+        mode: 'LIVE';
+        registrationFeePaidAt: string;
+        onboardingDeadlineAt: string;
+        identityVerificationStatus: IdentityVerificationStatus;
+        isRepayment: boolean;
+      };
+    }
+  | {
+      ok: false;
+      status: 401 | 403 | 409;
+      code: string;
+      error: string;
+    };
+
+/**
+ * Internal server-side domain helper for a future gateway-verified real $1 USD payment
+ * webhook or settlement. Intentionally NOT exposed as a public HTTP endpoint.
+ *
+ * - Requires active, non-legacy, email-verified and phone-verified Worker (role = 'USER').
+ * - Sets PAID/LIVE, registration_fee_paid_at, and a new 30-day onboarding_deadline_at.
+ * - On re-payment after expiry, starts a new 30-day onboarding window.
+ * - Strictly preserves identity_verification_status (previously APPROVED remains APPROVED).
+ */
+export function recordRealRegistrationFeePayment(
+  db: Database,
+  userId: string,
+  now: Date = new Date()
+): RecordRealRegistrationFeePaymentResult {
+  const nowIso = now.toISOString();
+  const deadlineIso = computeOnboardingDeadlineIso(nowIso);
+
+  return runTransaction<RecordRealRegistrationFeePaymentResult>(db, () => {
+    const row = queryOne<
+      RegistrationFeeUserRow & {
+        identity_verification_status: IdentityVerificationStatus;
+        registration_fee_paid_at: string | null;
+        onboarding_deadline_at: string | null;
+        onboarding_completed_at: string | null;
+      }
+    >(
+      db,
+      `SELECT id, role, is_legacy_account, email_verified, phone_verified,
+              is_suspended, deleted_at,
+              registration_fee_status, registration_fee_mode,
+              registration_fee_amount_cents, registration_fee_currency,
+              registration_fee_updated_at,
+              identity_verification_status,
+              registration_fee_paid_at,
+              onboarding_deadline_at,
+              onboarding_completed_at
+       FROM users
+       WHERE id = ?`,
+      [userId]
+    );
+
+    if (!row || row.deleted_at || Boolean(row.is_suspended)) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'AUTH_REQUIRED',
+        error: 'Authentication required.'
+      };
+    }
+
+    if (row.role !== 'USER') {
+      return {
+        ok: false,
+        status: 403,
+        code: 'WORKER_ONLY',
+        error: 'Registration fee payment applies only to Worker accounts.'
+      };
+    }
+
+    if (
+      isRegistrationFeeExemptAccount({
+        role: row.role,
+        isLegacyAccount: Boolean(row.is_legacy_account)
+      })
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'REGISTRATION_FEE_EXEMPT',
+        error: 'Legacy Worker accounts are exempt from the registration fee.'
+      };
+    }
+
+    if (!Boolean(row.email_verified)) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'EMAIL_VERIFICATION_REQUIRED',
+        error: 'Verify your email address before completing registration fee payment.'
+      };
+    }
+
+    if (!Boolean(row.phone_verified)) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'PHONE_VERIFICATION_REQUIRED',
+        error: 'Verify your phone number before completing registration fee payment.'
+      };
+    }
+
+    const alreadyPaidLive =
+      row.registration_fee_status === 'PAID' && row.registration_fee_mode === 'LIVE';
+    const existingDeadlineMs = row.onboarding_deadline_at
+      ? new Date(row.onboarding_deadline_at).getTime()
+      : NaN;
+    const isExpiredIncomplete =
+      alreadyPaidLive &&
+      !row.onboarding_completed_at &&
+      Number.isFinite(existingDeadlineMs) &&
+      existingDeadlineMs <= now.getTime();
+
+    if (alreadyPaidLive && !isExpiredIncomplete) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'ALREADY_PAID',
+        error: 'The registration fee is already paid for the active onboarding window.'
+      };
+    }
+
+    // Intentionally never updates identity_verification_status or identity_verifications.status
+    // so any previously APPROVED identity verification remains permanently approved.
+    runStmt(
+      db,
+      `UPDATE users
+       SET registration_fee_status = 'PAID',
+           registration_fee_mode = 'LIVE',
+           registration_fee_amount_cents = ?,
+           registration_fee_currency = ?,
+           registration_fee_updated_at = ?,
+           registration_fee_paid_at = ?,
+           onboarding_deadline_at = ?
+       WHERE id = ?
+         AND role = 'USER'
+         AND is_legacy_account = 0
+         AND email_verified = 1
+         AND phone_verified = 1
+         AND is_suspended = 0
+         AND deleted_at IS NULL`,
+      [
+        REGISTRATION_FEE_AMOUNT_CENTS,
+        REGISTRATION_FEE_CURRENCY,
+        nowIso,
+        nowIso,
+        deadlineIso,
+        row.id
+      ]
+    );
+
+    if (db.getRowsModified() !== 1) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'FEE_STATE_CHANGED',
+        error: 'Registration fee state changed before payment could be recorded.'
+      };
+    }
+
+    return {
+      ok: true,
+      data: {
+        userId: row.id,
+        status: 'PAID',
+        mode: 'LIVE',
+        registrationFeePaidAt: nowIso,
+        onboardingDeadlineAt: deadlineIso,
+        identityVerificationStatus: row.identity_verification_status,
+        isRepayment: isExpiredIncomplete
       }
     };
   });

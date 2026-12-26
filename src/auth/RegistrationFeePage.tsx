@@ -72,6 +72,16 @@ export function RegistrationFeePage() {
         setRedirectOverride('/dashboard');
         return;
       }
+      if (isFeeReallyPaid(snapshot) && user) {
+        setRedirectOverride(
+          getDefaultDashboardPath({
+            ...user,
+            registrationFeeStatus: snapshot.status,
+            registrationFeeMode: snapshot.mode
+          })
+        );
+        return;
+      }
       setFeeStatus(snapshot);
     } catch (err) {
       if (!isMountedRef.current) return;
@@ -403,9 +413,9 @@ export function RegistrationFeePage() {
                   ) : (
                     <div className="space-y-4">
                       <p className="rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs leading-5 text-amber-950">
-                        The identity verification step is not available yet. Your demo confirmation
-                        has been saved—no real charge occurred, and a real payment gateway will be
-                        integrated in a later stage.
+                        Demo confirmation does not qualify as a real payment and does not unlock
+                        identity verification or Professional Onboarding. No real charge occurred,
+                        and a real payment gateway will be integrated in a later stage.
                       </p>
                       <Link
                         to="/dashboard"
@@ -447,10 +457,22 @@ export function RegistrationFeePage() {
                     </p>
                   </div>
                   <Link
-                    to="/dashboard"
+                    to={
+                      user
+                        ? getDefaultDashboardPath({
+                            ...user,
+                            registrationFeeStatus: 'PAID',
+                            registrationFeeMode: 'LIVE'
+                          })
+                        : '/identity-verification'
+                    }
                     className="auth-submit inline-flex min-h-[44px] w-full items-center justify-center text-center"
                   >
-                    Go to Dashboard
+                    {user?.identityVerificationStatus === 'APPROVED'
+                      ? user.onboardingCompletedAt
+                        ? 'Go to Dashboard'
+                        : 'Continue to Professional Onboarding'
+                      : 'Continue to Identity Verification'}
                   </Link>
                 </div>
               ) : (

@@ -342,6 +342,191 @@ export function isRegistrationFeeExemptAccount(account: {
   return account.role !== 'USER' || Boolean(account.isLegacyAccount);
 }
 
+export type IdentityVerificationStatus =
+  | 'NOT_STARTED'
+  | 'PENDING_REVIEW'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'RESUBMISSION_REQUIRED';
+
+export type IdentityDocumentType =
+  | 'NATIONAL_ID'
+  | 'PASSPORT'
+  | 'DRIVERS_LICENSE';
+
+export type IdentityDocumentKind =
+  | 'DOCUMENT_FRONT'
+  | 'DOCUMENT_BACK'
+  | 'DOCUMENT_DATA_PAGE'
+  | 'SELFIE';
+
+export type IdentityDocumentMimeType =
+  | 'image/jpeg'
+  | 'image/png'
+  | 'image/webp';
+
+export const IDENTITY_MAX_RESUBMISSIONS = 5 as const;
+
+export const ONBOARDING_DEADLINE_DAYS = 30 as const;
+
+export const ONBOARDING_DEADLINE_MS = ONBOARDING_DEADLINE_DAYS * 24 * 60 * 60 * 1000;
+
+/**
+ * Public-safe representation of a Worker identity verification record.
+ * Intentionally excludes keyed HMAC hashes (never expose hashes via APIs).
+ */
+export interface IdentityVerification {
+  id: string;
+  userId: string;
+  status: IdentityVerificationStatus;
+  documentType: IdentityDocumentType;
+  legalFullName: string;
+  dateOfBirth: string;
+  documentCountry: string;
+  documentNumberLast4: string;
+  resubmissionCount: number;
+  maxResubmissions: number;
+  reviewReason: string | null;
+  reviewedBy: string | null;
+  reviewedAt: string | null;
+  submittedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * Metadata-only record for an identity image stored in private external/disk storage.
+ * Raw image bytes are never stored in SQLite.
+ */
+export interface IdentityDocument {
+  id: string;
+  verificationId: string;
+  userId: string;
+  kind: IdentityDocumentKind;
+  storageKey: string;
+  mimeType: IdentityDocumentMimeType;
+  byteSize: number;
+  sha256Checksum: string;
+  encrypted: boolean;
+  createdAt: string;
+}
+
+export interface IdentitySubmissionHistoryEntry {
+  id: string;
+  verificationId: string;
+  userId: string;
+  submissionNumber: number;
+  documentType: IdentityDocumentType;
+  documentNumberLast4: string;
+  status: IdentityVerificationStatus;
+  reviewReason: string | null;
+  reviewedBy: string | null;
+  reviewedAt: string | null;
+  submittedAt: string;
+  createdAt: string;
+}
+
+export interface OnboardingDeadlineInfo {
+  registrationFeePaidAt: string | null;
+  onboardingDeadlineAt: string | null;
+  onboardingCompletedAt: string | null;
+  isActive: boolean;
+  isExpired: boolean;
+  daysRemaining: number | null;
+}
+
+/**
+ * National ID (CNIC) and Driver's License require both front and back images.
+ * Passport requires only the data page (front) plus selfie.
+ */
+export function requiresDocumentBackImage(documentType: IdentityDocumentType): boolean {
+  return documentType === 'NATIONAL_ID' || documentType === 'DRIVERS_LICENSE';
+}
+
+/**
+ * Approved identity verifications can never be reset through ordinary resubmission.
+ * Resubmission is allowed only for REJECTED or RESUBMISSION_REQUIRED up to maxResubmissions (5).
+ */
+export function canResubmitIdentityVerification(
+  status: IdentityVerificationStatus,
+  resubmissionCount: number,
+  maxResubmissions: number = IDENTITY_MAX_RESUBMISSIONS
+): boolean {
+  if (status === 'APPROVED') return false;
+  if (status !== 'REJECTED' && status !== 'RESUBMISSION_REQUIRED') return false;
+  return resubmissionCount >= 0 && resubmissionCount < maxResubmissions;
+}
+
+/**
+ * Computes the ISO timestamp exactly 30 days after a real (PAID/LIVE) fee payment.
+ */
+export function computeOnboardingDeadlineIso(registrationFeePaidAtIso: string): string {
+  const startMs = new Date(registrationFeePaidAtIso).getTime();
+  if (!Number.isFinite(startMs)) {
+    throw new Error('Invalid registrationFeePaidAt timestamp.');
+  }
+  return new Date(startMs + ONBOARDING_DEADLINE_MS).toISOString();
+}
+
+/**
+ * Derives 30-day onboarding deadline status.
+ * DEMO_COMPLETED / DEMO mode strictly never starts the 30-day clock or counts as PAID.
+ */
+export function buildOnboardingDeadlineInfo(params: {
+  registrationFeeStatus?: RegistrationFeeStatus | null;
+  registrationFeeMode?: RegistrationFeeMode | null;
+  registrationFeePaidAt?: string | null;
+  onboardingDeadlineAt?: string | null;
+  onboardingCompletedAt?: string | null;
+  now?: Date;
+}): OnboardingDeadlineInfo {
+  const completedAt = params.onboardingCompletedAt ?? null;
+  if (!isRegistrationFeePaid(params.registrationFeeStatus, params.registrationFeeMode)) {
+    return {
+      registrationFeePaidAt: null,
+      onboardingDeadlineAt: null,
+      onboardingCompletedAt: completedAt,
+      isActive: false,
+      isExpired: false,
+      daysRemaining: null
+    };
+  }
+
+  const paidAt = params.registrationFeePaidAt ?? null;
+  if (!paidAt) {
+    return {
+      registrationFeePaidAt: null,
+      onboardingDeadlineAt: null,
+      onboardingCompletedAt: completedAt,
+      isActive: false,
+      isExpired: false,
+      daysRemaining: null
+    };
+  }
+
+  const deadlineAt = params.onboardingDeadlineAt ?? computeOnboardingDeadlineIso(paidAt);
+  const deadlineMs = new Date(deadlineAt).getTime();
+  const nowMs = (params.now ?? new Date()).getTime();
+  const isComplete = Boolean(completedAt);
+  const remainingMs = deadlineMs - nowMs;
+  const isExpired = !isComplete && Number.isFinite(deadlineMs) && remainingMs <= 0;
+  const daysRemaining =
+    isComplete || !Number.isFinite(deadlineMs)
+      ? null
+      : isExpired
+        ? 0
+        : Math.ceil(remainingMs / (24 * 60 * 60 * 1000));
+
+  return {
+    registrationFeePaidAt: paidAt,
+    onboardingDeadlineAt: deadlineAt,
+    onboardingCompletedAt: completedAt,
+    isActive: !isComplete,
+    isExpired,
+    daysRemaining
+  };
+}
+
 export interface AuthUser {
   id: string;
   email: string;
@@ -358,6 +543,10 @@ export interface AuthUser {
   registrationFeeAmountCents?: number;
   registrationFeeCurrency?: RegistrationFeeCurrency;
   registrationFeeUpdatedAt?: string | null;
+  identityVerificationStatus?: IdentityVerificationStatus;
+  registrationFeePaidAt?: string | null;
+  onboardingDeadlineAt?: string | null;
+  onboardingCompletedAt?: string | null;
   companyId?: string | null;
   companySlug?: string | null;
 }

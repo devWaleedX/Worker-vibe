@@ -577,12 +577,27 @@ async function runRegistrationAccessTests() {
     assert.equal(proposalUnpaid.status, 403);
     assert.equal(proposalUnpaid.json.code, 'REGISTRATION_FEE_REQUIRED');
 
-    // Once real PAID/LIVE status is present, full Worker access is restored
+    // Real PAID/LIVE alone still requires Identity Verification & Professional Onboarding
     db.run(
       `UPDATE users
        SET registration_fee_status = 'PAID',
            registration_fee_mode = 'LIVE',
            registration_fee_updated_at = ?
+       WHERE id = ?`,
+      [new Date().toISOString(), String(meUser.id)]
+    );
+
+    const overviewIdvPending = await getJson('/api/applicant/overview', {
+      Cookie: verifiedSessionCookie
+    });
+    assert.equal(overviewIdvPending.status, 403);
+    assert.equal(overviewIdvPending.json.code, 'IDENTITY_VERIFICATION_REQUIRED');
+
+    // Once PAID/LIVE + identity APPROVED + Professional Onboarding complete, full Worker access is restored
+    db.run(
+      `UPDATE users
+       SET identity_verification_status = 'APPROVED',
+           onboarding_completed_at = ?
        WHERE id = ?`,
       [new Date().toISOString(), String(meUser.id)]
     );

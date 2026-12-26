@@ -22,7 +22,10 @@ import {
 } from 'lucide-react';
 import {
   isWorkerDemoOnboardingPending,
+  isWorkerIdentityVerificationPending,
+  isWorkerOnboardingDeadlineExpired,
   isWorkerPhoneVerificationPending,
+  isWorkerProfessionalOnboardingPending,
   isWorkerRegistrationFeePending,
   useAuth
 } from '../context/AuthContext.tsx';
@@ -52,7 +55,10 @@ export function DashboardLayout({
   const isFeeRestricted =
     isWorkerPhoneVerificationPending(user) ||
     isWorkerRegistrationFeePending(user) ||
-    isWorkerDemoOnboardingPending(user);
+    isWorkerDemoOnboardingPending(user) ||
+    isWorkerIdentityVerificationPending(user) ||
+    isWorkerProfessionalOnboardingPending(user) ||
+    isWorkerOnboardingDeadlineExpired(user);
 
   const { data: notifData } = useQuery({
     queryKey: ['user-notifications', user?.id],
@@ -82,6 +88,64 @@ export function DashboardLayout({
 
   if (isWorkerRegistrationFeePending(user)) {
     return <Navigate to="/registration-fee" replace />;
+  }
+
+  if (isWorkerOnboardingDeadlineExpired(user)) {
+    return (
+      <Navigate
+        to={user.identityVerificationStatus === 'APPROVED' ? '/onboarding' : '/identity-verification'}
+        replace
+      />
+    );
+  }
+
+  if (isWorkerIdentityVerificationPending(user)) {
+    if (user.identityVerificationStatus === 'PENDING_REVIEW') {
+      const handlePendingLogout = async () => {
+        await logout();
+        navigate('/auth?mode=login', { replace: true });
+      };
+      return (
+        <main className="min-h-screen bg-[#F5F7FA] flex items-center justify-center px-4 py-10">
+          <div className="w-full max-w-lg rounded-2xl border border-[#E5E7EB] bg-white p-8 shadow-sm">
+            <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-sky-50 text-sky-700 mb-5">
+              <ShieldCheck className="h-6 w-6" />
+            </div>
+            <p className="text-xs font-semibold text-sky-800 mb-1.5">
+              Identity Verification · Pending Review
+            </p>
+            <h1 className="font-display text-2xl font-extrabold tracking-tight text-[#111827]">
+              Dashboard Access Restricted
+            </h1>
+            <p className="mt-2.5 text-sm leading-6 text-[#475569]">
+              Your identity verification submission is currently pending review. Your Worker
+              dashboard, applications, proposals, and notifications remain restricted until your
+              identity is approved and Professional Onboarding is completed.
+            </p>
+            <div className="mt-6 flex flex-col gap-3 sm:flex-row">
+              <Link
+                to="/identity-verification"
+                className="inline-flex min-h-[44px] flex-1 items-center justify-center rounded-xl bg-slate-950 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-800 whitespace-nowrap"
+              >
+                View Verification Status
+              </Link>
+              <button
+                type="button"
+                onClick={handlePendingLogout}
+                className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-slate-200 px-5 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 whitespace-nowrap"
+              >
+                Sign Out
+              </button>
+            </div>
+          </div>
+        </main>
+      );
+    }
+    return <Navigate to="/identity-verification" replace />;
+  }
+
+  if (isWorkerProfessionalOnboardingPending(user)) {
+    return <Navigate to="/onboarding" replace />;
   }
 
   if (isWorkerDemoOnboardingPending(user)) {

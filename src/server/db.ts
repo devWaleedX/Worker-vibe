@@ -88,7 +88,13 @@ export async function getDb(): Promise<Database> {
       const paidProjectsChanged = ensurePaidProjectsSchema(dbInstance);
       const workerVerificationChanged = ensureWorkerVerificationSchema(dbInstance);
       const registrationFeeChanged = ensureRegistrationFeeSchema(dbInstance);
-      if (paidProjectsChanged || workerVerificationChanged || registrationFeeChanged) {
+      const identityVerificationChanged = ensureIdentityVerificationSchema(dbInstance);
+      if (
+        paidProjectsChanged ||
+        workerVerificationChanged ||
+        registrationFeeChanged ||
+        identityVerificationChanged
+      ) {
         persistDb();
       }
       return dbInstance;
@@ -100,6 +106,7 @@ export async function getDb(): Promise<Database> {
     ensurePaidProjectsSchema(db);
     ensureWorkerVerificationSchema(db);
     ensureRegistrationFeeSchema(db);
+    ensureIdentityVerificationSchema(db);
     persistDb();
     return db;
   })();
@@ -550,6 +557,348 @@ export function ensureRegistrationFeeSchema(db: Database): boolean {
   return changed;
 }
 
+/**
+ * Idempotently adds the Worker Identity Verification database foundation:
+ * - Additive users columns for identity status & 30-day real-payment onboarding deadline
+ * - identity_verifications (unique per Worker, keyed HMAC hash only — never plaintext IDs)
+ * - identity_documents (metadata only — never raw image binaries in SQLite)
+ * - identity_document_registry (retained after account deletion for duplicate prevention)
+ * - identity_verification_history (initial submission + up to 5 resubmissions)
+ * - Triggers protecting APPROVED status, resubmission cap, retention on delete,
+ *   and ensuring DEMO_COMPLETED never starts the 30-day real-payment deadline.
+ */
+function hasIdentityDocumentDataPageCheck(db: Database): boolean {
+  const row = queryOne<{ sql: string | null }>(
+    db,
+    `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'identity_documents'`
+  );
+  if (!row?.sql) return false;
+  return /CHECK\s*\(\s*kind\s+IN\s*\([^)]*'DOCUMENT_DATA_PAGE'[^)]*\)\s*\)/i.test(row.sql);
+}
+
+export function ensureIdentityVerificationSchema(db: Database): boolean {
+  db.run('PRAGMA foreign_keys = ON');
+  const tables = getSchemaObjectNames(db, 'table');
+  if (!tables.has('users')) {
+    return false;
+  }
+
+  let changed = false;
+  const userCols = new Set(
+    queryAll<{ name: string }>(db, `PRAGMA table_info(users)`).map((col) => col.name)
+  );
+
+  const addUserCol = (name: string, definition: string) => {
+    if (!userCols.has(name)) {
+      db.run(`ALTER TABLE users ADD COLUMN ${name} ${definition}`);
+      userCols.add(name);
+      changed = true;
+    }
+  };
+
+  addUserCol(
+    'identity_verification_status',
+    "TEXT NOT NULL DEFAULT 'NOT_STARTED' CHECK (identity_verification_status IN ('NOT_STARTED', 'PENDING_REVIEW', 'APPROVED', 'REJECTED', 'RESUBMISSION_REQUIRED'))"
+  );
+  addUserCol('registration_fee_paid_at', 'TEXT');
+  addUserCol('onboarding_deadline_at', 'TEXT');
+  addUserCol('onboarding_completed_at', 'TEXT');
+
+  if (!tables.has('identity_verifications')) {
+    db.run(`
+      CREATE TABLE identity_verifications (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+        status TEXT NOT NULL DEFAULT 'NOT_STARTED'
+          CHECK (status IN ('NOT_STARTED', 'PENDING_REVIEW', 'APPROVED', 'REJECTED', 'RESUBMISSION_REQUIRED')),
+        document_type TEXT NOT NULL
+          CHECK (document_type IN ('NATIONAL_ID', 'PASSPORT', 'DRIVERS_LICENSE')),
+        legal_full_name TEXT NOT NULL CHECK (length(trim(legal_full_name)) >= 2),
+        date_of_birth TEXT NOT NULL
+          CHECK (date_of_birth GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+        document_country TEXT NOT NULL CHECK (length(trim(document_country)) >= 2),
+        document_number_hash TEXT NOT NULL
+          CHECK (length(document_number_hash) = 64 AND document_number_hash NOT GLOB '*[^0-9a-fA-F]*'),
+        document_number_last4 TEXT NOT NULL
+          CHECK (length(document_number_last4) BETWEEN 1 AND 4),
+        resubmission_count INTEGER NOT NULL DEFAULT 0
+          CHECK (resubmission_count >= 0 AND resubmission_count <= 5),
+        max_resubmissions INTEGER NOT NULL DEFAULT 5
+          CHECK (max_resubmissions = 5),
+        review_reason TEXT,
+        reviewed_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+        reviewed_at TEXT,
+        submitted_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+    changed = true;
+  }
+
+  if (!tables.has('identity_documents')) {
+    db.run(`
+      CREATE TABLE identity_documents (
+        id TEXT PRIMARY KEY,
+        verification_id TEXT NOT NULL REFERENCES identity_verifications(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('DOCUMENT_FRONT', 'DOCUMENT_BACK', 'DOCUMENT_DATA_PAGE', 'SELFIE')),
+        storage_key TEXT NOT NULL UNIQUE CHECK (length(trim(storage_key)) >= 16),
+        mime_type TEXT NOT NULL CHECK (mime_type IN ('image/jpeg', 'image/png', 'image/webp')),
+        byte_size INTEGER NOT NULL CHECK (byte_size > 0),
+        sha256_checksum TEXT NOT NULL
+          CHECK (length(sha256_checksum) = 64 AND sha256_checksum NOT GLOB '*[^0-9a-fA-F]*'),
+        encrypted INTEGER NOT NULL DEFAULT 0 CHECK (encrypted IN (0, 1)),
+        created_at TEXT NOT NULL
+      );
+    `);
+    changed = true;
+  } else if (!hasIdentityDocumentDataPageCheck(db)) {
+    // SQLite cannot alter a CHECK constraint in place; rebuild atomically while preserving all rows.
+    db.run('BEGIN TRANSACTION');
+    try {
+      db.run(`
+        CREATE TABLE identity_documents_new (
+          id TEXT PRIMARY KEY,
+          verification_id TEXT NOT NULL REFERENCES identity_verifications(id) ON DELETE CASCADE,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL CHECK (kind IN ('DOCUMENT_FRONT', 'DOCUMENT_BACK', 'DOCUMENT_DATA_PAGE', 'SELFIE')),
+          storage_key TEXT NOT NULL UNIQUE CHECK (length(trim(storage_key)) >= 16),
+          mime_type TEXT NOT NULL CHECK (mime_type IN ('image/jpeg', 'image/png', 'image/webp')),
+          byte_size INTEGER NOT NULL CHECK (byte_size > 0),
+          sha256_checksum TEXT NOT NULL
+            CHECK (length(sha256_checksum) = 64 AND sha256_checksum NOT GLOB '*[^0-9a-fA-F]*'),
+          encrypted INTEGER NOT NULL DEFAULT 0 CHECK (encrypted IN (0, 1)),
+          created_at TEXT NOT NULL
+        );
+      `);
+      db.run(`
+        INSERT INTO identity_documents_new (
+          id, verification_id, user_id, kind, storage_key, mime_type,
+          byte_size, sha256_checksum, encrypted, created_at
+        )
+        SELECT
+          id, verification_id, user_id, kind, storage_key, mime_type,
+          byte_size, sha256_checksum, encrypted, created_at
+        FROM identity_documents;
+      `);
+      db.run('DROP TABLE identity_documents');
+      db.run('ALTER TABLE identity_documents_new RENAME TO identity_documents');
+      db.run('COMMIT');
+      changed = true;
+    } catch (err) {
+      try {
+        db.run('ROLLBACK');
+      } catch {
+        // Transaction may already be rolled back
+      }
+      throw err;
+    }
+  }
+
+  if (!tables.has('identity_document_registry')) {
+    db.run(`
+      CREATE TABLE identity_document_registry (
+        id TEXT PRIMARY KEY,
+        document_number_hash TEXT NOT NULL UNIQUE
+          CHECK (length(document_number_hash) = 64 AND document_number_hash NOT GLOB '*[^0-9a-fA-F]*'),
+        document_type TEXT NOT NULL
+          CHECK (document_type IN ('NATIONAL_ID', 'PASSPORT', 'DRIVERS_LICENSE')),
+        document_country TEXT NOT NULL CHECK (length(trim(document_country)) >= 2),
+        owner_user_id TEXT,
+        status TEXT NOT NULL DEFAULT 'ACTIVE'
+          CHECK (status IN ('ACTIVE', 'RETAINED_AFTER_DELETION')),
+        first_registered_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL,
+        retained_until TEXT
+      );
+    `);
+    changed = true;
+  }
+
+  if (!tables.has('identity_verification_history')) {
+    db.run(`
+      CREATE TABLE identity_verification_history (
+        id TEXT PRIMARY KEY,
+        verification_id TEXT NOT NULL REFERENCES identity_verifications(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        submission_number INTEGER NOT NULL CHECK (submission_number >= 0 AND submission_number <= 5),
+        document_type TEXT NOT NULL
+          CHECK (document_type IN ('NATIONAL_ID', 'PASSPORT', 'DRIVERS_LICENSE')),
+        document_number_last4 TEXT NOT NULL CHECK (length(document_number_last4) BETWEEN 1 AND 4),
+        status TEXT NOT NULL
+          CHECK (status IN ('NOT_STARTED', 'PENDING_REVIEW', 'APPROVED', 'REJECTED', 'RESUBMISSION_REQUIRED')),
+        review_reason TEXT,
+        reviewed_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+        reviewed_at TEXT,
+        submitted_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE (verification_id, submission_number)
+      );
+    `);
+    changed = true;
+  }
+
+  if (!tables.has('identity_verification_checks')) {
+    db.run(`
+      CREATE TABLE identity_verification_checks (
+        id TEXT PRIMARY KEY,
+        verification_id TEXT NOT NULL REFERENCES identity_verifications(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        submission_number INTEGER NOT NULL CHECK (submission_number >= 0 AND submission_number <= 5),
+        check_name TEXT NOT NULL,
+        outcome TEXT NOT NULL CHECK (outcome IN ('PASS', 'FAIL', 'INCONCLUSIVE', 'PROVIDER_NOT_CONFIGURED')),
+        severity TEXT NOT NULL CHECK (severity IN ('BLOCKING', 'ADVISORY')),
+        reason TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    `);
+    changed = true;
+  }
+
+  const indexes = getSchemaObjectNames(db, 'index');
+  const ensureIndex = (name: string, sql: string) => {
+    if (!indexes.has(name)) {
+      db.run(sql);
+      indexes.add(name);
+      changed = true;
+    }
+  };
+
+  ensureIndex(
+    'idx_identity_checks_verification',
+    'CREATE INDEX idx_identity_checks_verification ON identity_verification_checks(verification_id, submission_number DESC);'
+  );
+
+  ensureIndex(
+    'idx_users_identity_status',
+    'CREATE INDEX idx_users_identity_status ON users(role, identity_verification_status);'
+  );
+  ensureIndex(
+    'idx_identity_verifications_status',
+    'CREATE INDEX idx_identity_verifications_status ON identity_verifications(status, submitted_at);'
+  );
+  ensureIndex(
+    'idx_identity_verifications_doc_hash_unique',
+    'CREATE UNIQUE INDEX idx_identity_verifications_doc_hash_unique ON identity_verifications(document_number_hash);'
+  );
+  ensureIndex(
+    'idx_identity_documents_verification',
+    'CREATE INDEX idx_identity_documents_verification ON identity_documents(verification_id, kind);'
+  );
+  ensureIndex(
+    'idx_identity_documents_user',
+    'CREATE INDEX idx_identity_documents_user ON identity_documents(user_id);'
+  );
+  ensureIndex(
+    'idx_identity_registry_owner',
+    'CREATE INDEX idx_identity_registry_owner ON identity_document_registry(owner_user_id);'
+  );
+  ensureIndex(
+    'idx_identity_history_verification',
+    'CREATE INDEX idx_identity_history_verification ON identity_verification_history(verification_id, submission_number DESC);'
+  );
+
+  const triggers = getSchemaObjectNames(db, 'trigger');
+  const ensureTrigger = (name: string, sql: string) => {
+    if (!triggers.has(name)) {
+      db.run(sql);
+      triggers.add(name);
+      changed = true;
+    }
+  };
+
+  // Prevent approved identity status from ever being reset or downgraded on either table.
+  ensureTrigger(
+    'trg_identity_verif_approved_lock',
+    `
+      CREATE TRIGGER trg_identity_verif_approved_lock
+      BEFORE UPDATE OF status ON identity_verifications
+      FOR EACH ROW
+      WHEN OLD.status = 'APPROVED' AND NEW.status != 'APPROVED'
+      BEGIN
+        SELECT RAISE(ABORT, 'Approved identity verification cannot be reset');
+      END;
+    `
+  );
+
+  ensureTrigger(
+    'trg_users_identity_status_approved_lock',
+    `
+      CREATE TRIGGER trg_users_identity_status_approved_lock
+      BEFORE UPDATE OF identity_verification_status ON users
+      FOR EACH ROW
+      WHEN OLD.identity_verification_status = 'APPROVED'
+        AND NEW.identity_verification_status != 'APPROVED'
+      BEGIN
+        SELECT RAISE(ABORT, 'Approved identity verification status cannot be reset');
+      END;
+    `
+  );
+
+  // Enforce monotonic resubmission count capped at max_resubmissions (5).
+  ensureTrigger(
+    'trg_identity_verif_resubmission_limit',
+    `
+      CREATE TRIGGER trg_identity_verif_resubmission_limit
+      BEFORE UPDATE OF resubmission_count ON identity_verifications
+      FOR EACH ROW
+      WHEN NEW.resubmission_count < OLD.resubmission_count
+        OR NEW.resubmission_count > NEW.max_resubmissions
+      BEGIN
+        SELECT RAISE(ABORT, 'Invalid identity resubmission count transition');
+      END;
+    `
+  );
+
+  // Retain duplicate-prevention HMAC registry entries after Worker account deletion.
+  ensureTrigger(
+    'trg_users_retain_identity_hash',
+    `
+      CREATE TRIGGER trg_users_retain_identity_hash
+      AFTER DELETE ON users
+      FOR EACH ROW
+      BEGIN
+        UPDATE identity_document_registry
+        SET owner_user_id = NULL,
+            status = 'RETAINED_AFTER_DELETION'
+        WHERE owner_user_id = OLD.id;
+      END;
+    `
+  );
+
+  // Enforce that 30-day onboarding deadline fields can ONLY be set for real PAID/LIVE fees.
+  ensureTrigger(
+    'trg_users_onboarding_deadline_insert',
+    `
+      CREATE TRIGGER trg_users_onboarding_deadline_insert
+      BEFORE INSERT ON users
+      FOR EACH ROW
+      WHEN (NEW.registration_fee_paid_at IS NOT NULL OR NEW.onboarding_deadline_at IS NOT NULL)
+        AND NOT (NEW.registration_fee_status = 'PAID' AND NEW.registration_fee_mode = 'LIVE')
+      BEGIN
+        SELECT RAISE(ABORT, 'Onboarding deadline requires real PAID/LIVE registration fee');
+      END;
+    `
+  );
+
+  ensureTrigger(
+    'trg_users_onboarding_deadline_update',
+    `
+      CREATE TRIGGER trg_users_onboarding_deadline_update
+      BEFORE UPDATE OF registration_fee_status, registration_fee_mode, registration_fee_paid_at, onboarding_deadline_at ON users
+      FOR EACH ROW
+      WHEN (NEW.registration_fee_paid_at IS NOT NULL OR NEW.onboarding_deadline_at IS NOT NULL)
+        AND NOT (NEW.registration_fee_status = 'PAID' AND NEW.registration_fee_mode = 'LIVE')
+      BEGIN
+        SELECT RAISE(ABORT, 'Onboarding deadline requires real PAID/LIVE registration fee');
+      END;
+    `
+  );
+
+  return changed;
+}
+
 function initializeSchemaAndSeed(db: Database): void {
   db.run(`
     PRAGMA foreign_keys = ON;
@@ -578,6 +927,11 @@ function initializeSchemaAndSeed(db: Database): void {
       registration_fee_currency TEXT NOT NULL DEFAULT 'USD'
         CHECK (registration_fee_currency = 'USD'),
       registration_fee_updated_at TEXT,
+      identity_verification_status TEXT NOT NULL DEFAULT 'NOT_STARTED'
+        CHECK (identity_verification_status IN ('NOT_STARTED', 'PENDING_REVIEW', 'APPROVED', 'REJECTED', 'RESUBMISSION_REQUIRED')),
+      registration_fee_paid_at TEXT,
+      onboarding_deadline_at TEXT,
+      onboarding_completed_at TEXT,
       is_suspended INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,

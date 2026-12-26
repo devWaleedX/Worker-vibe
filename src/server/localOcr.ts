@@ -81,7 +81,7 @@ export function resolveLocalOcrAssets(options: LocalOcrOptions = {}): LocalOcrAs
       langPath: null,
       language,
       gzip,
-      reason: 'Invalid OCR language code configured; manual review is required.'
+      reason: 'Invalid OCR language code configured; automated verification could not run.'
     };
   }
 
@@ -112,7 +112,7 @@ export function resolveLocalOcrAssets(options: LocalOcrOptions = {}): LocalOcrAs
       langPath: null,
       language,
       gzip,
-      reason: 'Local Tesseract.js worker script is not installed; manual review is required.'
+      reason: 'Local Tesseract.js worker script is not installed; automated verification could not run.'
     };
   }
 
@@ -124,7 +124,7 @@ export function resolveLocalOcrAssets(options: LocalOcrOptions = {}): LocalOcrAs
       langPath: null,
       language,
       gzip,
-      reason: 'Local Tesseract.js worker script is missing; manual review is required.'
+      reason: 'Local Tesseract.js worker script is missing; automated verification could not run.'
     };
   }
 
@@ -155,7 +155,7 @@ export function resolveLocalOcrAssets(options: LocalOcrOptions = {}): LocalOcrAs
       langPath: null,
       language,
       gzip,
-      reason: 'Local Tesseract.js WASM core package is not installed; manual review is required.'
+      reason: 'Local Tesseract.js WASM core package is not installed; automated verification could not run.'
     };
   }
 
@@ -171,7 +171,7 @@ export function resolveLocalOcrAssets(options: LocalOcrOptions = {}): LocalOcrAs
       langPath: null,
       language,
       gzip,
-      reason: 'Local Tesseract.js WASM core binaries are missing; manual review is required.'
+      reason: 'Local Tesseract.js WASM core binaries are missing; automated verification could not run.'
     };
   }
 
@@ -202,7 +202,7 @@ export function resolveLocalOcrAssets(options: LocalOcrOptions = {}): LocalOcrAs
         langPath: null,
         language,
         gzip,
-        reason: 'Local English OCR language data is not installed; manual review is required.'
+        reason: 'Local English OCR language data is not installed; automated verification could not run.'
       };
     }
   } else {
@@ -213,7 +213,7 @@ export function resolveLocalOcrAssets(options: LocalOcrOptions = {}): LocalOcrAs
       langPath: null,
       language,
       gzip,
-      reason: `Local OCR language data for "${language}" is not configured; manual review is required.`
+      reason: `Local OCR language data for "${language}" is not configured; automated verification could not run.`
     };
   }
 
@@ -226,7 +226,7 @@ export function resolveLocalOcrAssets(options: LocalOcrOptions = {}): LocalOcrAs
       langPath,
       language,
       gzip,
-      reason: `Local OCR language file for "${language}" is missing; manual review is required.`
+      reason: `Local OCR language file for "${language}" is missing; automated verification could not run.`
     };
   }
 
@@ -998,7 +998,7 @@ export function createLocalTesseractOcrExtractor(
           status: 'UNAVAILABLE',
           reason:
             assets.reason ??
-            'Local OCR engine or language data is unavailable; manual review is required.'
+            'Local OCR engine or language data is unavailable; automated verification could not run.'
         };
       }
 
@@ -1024,7 +1024,8 @@ export function createLocalTesseractOcrExtractor(
             if (code === 'OCR_TIMEOUT') {
               return {
                 status: 'FAILED',
-                reason: 'Local OCR timed out while processing the document; manual review is required.'
+                reason:
+                  'Local OCR timed out while processing the document. Please try resubmitting clearer images.'
               };
             }
             return {
@@ -1095,12 +1096,13 @@ export function createLocalTesseractOcrExtractor(
           return {
             status: 'UNAVAILABLE',
             reason:
-              'Local OCR service is temporarily busy. Your submission has been queued for manual review.'
+              'Local OCR service is temporarily busy. Please try resubmitting in a few moments.'
           };
         }
         return {
           status: 'FAILED',
-          reason: 'Local OCR processing failed; manual review is required.'
+          reason:
+            'Local OCR processing failed. Please try resubmitting clearer document images.'
         };
       }
     }

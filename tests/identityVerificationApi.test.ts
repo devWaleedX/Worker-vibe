@@ -152,7 +152,12 @@ async function runTests() {
     const storageMod = await import('../src/server/identityStorage.ts');
     const idvMod = await import('../src/server/identityVerification.ts');
     const { LocalEncryptedIdentityStorage, IDENTITY_MAX_FILE_SIZE_BYTES } = storageMod;
-    const { DUPLICATE_CNIC_ERROR_MESSAGE, evaluateIdentityDecision } = idvMod;
+    const {
+      DUPLICATE_CNIC_ERROR_MESSAGE,
+      evaluateIdentityDecision,
+      runAutomatedIdentityChecks,
+      hashDocumentNumber
+    } = idvMod;
     const apiMod = await import('../src/server/apiRoutes.ts');
     const db = await dbMod.getDb();
 
@@ -557,7 +562,7 @@ async function runTests() {
     );
     assert.equal(listAllFilesRecursive(storageDir).length, 3, 'Replaced file must be cleaned up');
 
-    // 8. Submit complete NATIONAL_ID package -> PENDING_REVIEW (never auto-approved)
+    // 8. Submit complete NATIONAL_ID package with unavailable OCR -> RESUBMISSION_REQUIRED (never PENDING_REVIEW)
     const submit1 = await httpRequest(port, {
       method: 'POST',
       path: '/api/auth/identity/submit',
@@ -565,10 +570,11 @@ async function runTests() {
       json: {}
     });
     assert.equal(submit1.status, 200);
-    assert.equal(submit1.json?.status, 'PENDING_REVIEW');
+    assert.equal(submit1.json?.status, 'RESUBMISSION_REQUIRED');
     assert.equal(submit1.json?.submissionNumber, 0);
     assert.equal(JSON.stringify(submit1.json).includes('storageKey'), false);
     assert.equal(JSON.stringify(submit1.json).includes('documentNumberHash'), false);
+    assert.equal(/manual\s+(admin\s+)?review/i.test(JSON.stringify(submit1.json)), false);
 
     // 9. Duplicate CNIC detection with DIFFERENT formatting (no hyphens) -> exact approved message
     const dupDraft = await httpRequest(port, {
@@ -654,7 +660,7 @@ async function runTests() {
       rawBody: mpPassport.body
     });
     assert.equal(rPassport.status, 200);
-    assert.equal(rPassport.json?.status, 'PENDING_REVIEW');
+    assert.equal(rPassport.json?.status, 'RESUBMISSION_REQUIRED');
     assert.equal((rPassport.json?.documents as unknown[]).length, 2);
 
     // 12. APPROVED status protection
@@ -693,8 +699,9 @@ async function runTests() {
       409
     );
 
-    // 13. Decision engine sanity: OCR/image quality alone NEVER auto-approves
-    const decisionPending = evaluateIdentityDecision({
+    // 13. Option A Automatic Decision Engine assertions:
+    // 13a. Missing required local checks -> RESUBMISSION_REQUIRED (never PENDING_REVIEW or APPROVED)
+    const decisionIncomplete = evaluateIdentityDecision({
       checks: [
         { check: 'DOCUMENT_TYPE_VALIDATION', outcome: 'PASS', severity: 'BLOCKING', reason: 'ok' },
         { check: 'IMAGE_QUALITY_VALIDATION', outcome: 'PASS', severity: 'BLOCKING', reason: 'ok' },
@@ -703,7 +710,163 @@ async function runTests() {
       ],
       nextResubmissionCount: 0
     });
-    assert.equal(decisionPending.decision, 'PENDING_REVIEW');
+    assert.equal(decisionIncomplete.decision, 'RESUBMISSION_REQUIRED');
+    assert.equal(/manual\s+(admin\s+)?review/i.test(decisionIncomplete.reason), false);
+
+    // 13b. All 8 required local checks PASS + 4 paid checks PROVIDER_NOT_CONFIGURED -> APPROVED with honest disclosure
+    const decisionApproved = evaluateIdentityDecision({
+      checks: [
+        { check: 'DOCUMENT_TYPE_VALIDATION', outcome: 'PASS', severity: 'BLOCKING', reason: 'ok' },
+        { check: 'REQUIRED_IMAGES_PRESENT', outcome: 'PASS', severity: 'BLOCKING', reason: 'ok' },
+        { check: 'IMAGE_QUALITY_VALIDATION', outcome: 'PASS', severity: 'BLOCKING', reason: 'ok' },
+        { check: 'DUPLICATE_CNIC_REGISTRY_CHECK', outcome: 'PASS', severity: 'BLOCKING', reason: 'ok' },
+        { check: 'EXISTING_ACCOUNT_DUPLICATE_CHECK', outcome: 'PASS', severity: 'BLOCKING', reason: 'ok' },
+        { check: 'LOCAL_OCR_EXTRACTION', outcome: 'PASS', severity: 'ADVISORY', reason: 'ok' },
+        { check: 'DOCUMENT_EXPIRY_CHECK', outcome: 'PASS', severity: 'BLOCKING', reason: 'ok' },
+        { check: 'EXTRACTED_DETAILS_COMPARISON', outcome: 'PASS', severity: 'ADVISORY', reason: 'ok' },
+        { check: 'FACE_MATCH', outcome: 'PROVIDER_NOT_CONFIGURED', severity: 'ADVISORY', reason: 'off' },
+        { check: 'DUPLICATE_FACE_DETECTION', outcome: 'PROVIDER_NOT_CONFIGURED', severity: 'ADVISORY', reason: 'off' },
+        { check: 'LIVENESS_DETECTION', outcome: 'PROVIDER_NOT_CONFIGURED', severity: 'ADVISORY', reason: 'off' },
+        { check: 'DOCUMENT_AUTHENTICITY', outcome: 'PROVIDER_NOT_CONFIGURED', severity: 'ADVISORY', reason: 'off' }
+      ],
+      nextResubmissionCount: 0
+    });
+    assert.equal(decisionApproved.decision, 'APPROVED');
+    assert.match(decisionApproved.reason, /authenticity/i);
+    assert.match(decisionApproved.reason, /face matching/i);
+    assert.match(decisionApproved.reason, /liveness/i);
+
+    // 13c. Same last-4 digits but DIFFERENT full document number -> FAIL -> RESUBMISSION_REQUIRED
+    const sameLast4Hash = hashDocumentNumber(TEST_HMAC_SECRET, 'PK', 'PASSPORT', 'AA1234455');
+    const sameLast4Checks = await runAutomatedIdentityChecks({
+      db,
+      userId: 'unit-same-last4',
+      documentType: 'PASSPORT',
+      legalFullName: 'Exact Match Name',
+      dateOfBirth: '1993-06-10',
+      documentCountry: 'PK',
+      documentNumberHash: sameLast4Hash,
+      documentNumberLast4: '4455',
+      hmacSecret: TEST_HMAC_SECRET,
+      documents: [
+        { kind: 'DOCUMENT_DATA_PAGE', mimeType: 'image/jpeg', buffer: jpegFront },
+        { kind: 'SELFIE', mimeType: 'image/webp', buffer: webpSelfie }
+      ],
+      deps: {
+        now: () => new Date('2026-12-24T03:00:00.000Z'),
+        ocrExtractor: {
+          engineName: 'test-last4-ocr',
+          async extract() {
+            return {
+              status: 'EXTRACTED',
+              engine: 'test-last4-ocr',
+              fields: {
+                legalFullName: 'Exact Match Name',
+                dateOfBirth: '1993-06-10',
+                documentNumber: 'ZZ9994455',
+                documentCountry: 'PK',
+                expiryDate: '2032-01-01'
+              }
+            };
+          }
+        }
+      }
+    });
+    assert.equal(
+      sameLast4Checks.find((c) => c.check === 'EXTRACTED_DETAILS_COMPARISON')?.outcome,
+      'FAIL'
+    );
+    assert.equal(
+      evaluateIdentityDecision({ checks: sameLast4Checks, nextResubmissionCount: 0 }).decision,
+      'RESUBMISSION_REQUIRED'
+    );
+
+    // 13d. Missing expiry date -> INCONCLUSIVE -> RESUBMISSION_REQUIRED
+    const noExpiryChecks = await runAutomatedIdentityChecks({
+      db,
+      userId: 'unit-no-expiry',
+      documentType: 'PASSPORT',
+      legalFullName: 'Exact Match Name',
+      dateOfBirth: '1993-06-10',
+      documentCountry: 'PK',
+      documentNumberHash: sameLast4Hash,
+      documentNumberLast4: '4455',
+      hmacSecret: TEST_HMAC_SECRET,
+      documents: [
+        { kind: 'DOCUMENT_DATA_PAGE', mimeType: 'image/jpeg', buffer: jpegFront },
+        { kind: 'SELFIE', mimeType: 'image/webp', buffer: webpSelfie }
+      ],
+      deps: {
+        now: () => new Date('2026-12-24T03:00:00.000Z'),
+        ocrExtractor: {
+          engineName: 'test-no-expiry-ocr',
+          async extract() {
+            return {
+              status: 'EXTRACTED',
+              engine: 'test-no-expiry-ocr',
+              fields: {
+                legalFullName: 'Exact Match Name',
+                dateOfBirth: '1993-06-10',
+                documentNumber: 'AA1234455',
+                documentCountry: 'PK'
+              }
+            };
+          }
+        }
+      }
+    });
+    assert.equal(
+      noExpiryChecks.find((c) => c.check === 'DOCUMENT_EXPIRY_CHECK')?.outcome,
+      'INCONCLUSIVE'
+    );
+    assert.equal(
+      evaluateIdentityDecision({ checks: noExpiryChecks, nextResubmissionCount: 0 }).decision,
+      'RESUBMISSION_REQUIRED'
+    );
+
+    // 13e. Issuing country mismatch -> EXTRACTED_DETAILS_COMPARISON=FAIL -> RESUBMISSION_REQUIRED
+    const wrongCountryChecks = await runAutomatedIdentityChecks({
+      db,
+      userId: 'unit-wrong-country',
+      documentType: 'PASSPORT',
+      legalFullName: 'Exact Match Name',
+      dateOfBirth: '1993-06-10',
+      documentCountry: 'PK',
+      documentNumberHash: sameLast4Hash,
+      documentNumberLast4: '4455',
+      hmacSecret: TEST_HMAC_SECRET,
+      documents: [
+        { kind: 'DOCUMENT_DATA_PAGE', mimeType: 'image/jpeg', buffer: jpegFront },
+        { kind: 'SELFIE', mimeType: 'image/webp', buffer: webpSelfie }
+      ],
+      deps: {
+        now: () => new Date('2026-12-24T03:00:00.000Z'),
+        ocrExtractor: {
+          engineName: 'test-country-ocr',
+          async extract() {
+            return {
+              status: 'EXTRACTED',
+              engine: 'test-country-ocr',
+              fields: {
+                legalFullName: 'Exact Match Name',
+                dateOfBirth: '1993-06-10',
+                documentNumber: 'AA1234455',
+                documentCountry: 'US',
+                expiryDate: '2032-01-01'
+              }
+            };
+          }
+        }
+      }
+    });
+    assert.equal(
+      wrongCountryChecks.find((c) => c.check === 'EXTRACTED_DETAILS_COMPARISON')?.outcome,
+      'FAIL'
+    );
+    assert.equal(
+      evaluateIdentityDecision({ checks: wrongCountryChecks, nextResubmissionCount: 0 }).decision,
+      'RESUBMISSION_REQUIRED'
+    );
 
     // 14. OCR expiry & resubmission limit (0 initial + 5 resubmissions -> 6th rejected)
     let ocrMode: 'EXPIRED' | 'VALID' = 'EXPIRED';
@@ -794,7 +957,7 @@ async function runTests() {
     assert.equal((histRes.json?.history as unknown[]).length, 6);
     assert.equal((histRes.json?.resubmission as Record<string, number>).remainingAttempts, 0);
 
-    // Matching OCR + future expiry on a fresh Worker STILL yields PENDING_REVIEW (never auto-approved)
+    // Matching OCR + future expiry on a fresh Worker -> APPROVED (Option A), paid checks stay PROVIDER_NOT_CONFIGURED
     seedUser('w-ocr-ok', 'USER', { feeStatus: 'PAID', feeMode: 'LIVE', paidAt, deadlineAt });
     ocrMode = 'VALID';
     const mpOcrOk = buildMultipart({
@@ -810,8 +973,6 @@ async function runTests() {
         { fieldName: 'SELFIE', fileName: 's.webp', contentType: 'image/webp', content: webpSelfie }
       ]
     });
-    // Use main server for OCR-ok test? Need OCR extractor -> hit ocrServer with a fresh request:
-    // Actually ocrServer rate limit (10/min) is already at 7, so request #8 succeeds!
     const rOcrOk = await httpRequest(ocrPort, {
       method: 'POST',
       path: '/api/auth/identity/submit',
@@ -820,7 +981,17 @@ async function runTests() {
       rawBody: mpOcrOk.body
     });
     assert.equal(rOcrOk.status, 200);
-    assert.equal(rOcrOk.json?.status, 'PENDING_REVIEW', 'Matching OCR must NOT auto-approve without authenticity/biometric checks');
+    assert.equal(rOcrOk.json?.status, 'APPROVED', 'All passing local checks must approve under Option A');
+    const ocrOkChecks = (rOcrOk.json?.checks as Array<{ check: string; outcome: string }>) ?? [];
+    for (const providerCheck of ['FACE_MATCH', 'DUPLICATE_FACE_DETECTION', 'LIVENESS_DETECTION', 'DOCUMENT_AUTHENTICITY']) {
+      assert.equal(
+        ocrOkChecks.find((c) => c.check === providerCheck)?.outcome,
+        'PROVIDER_NOT_CONFIGURED',
+        `${providerCheck} must remain truthfully PROVIDER_NOT_CONFIGURED`
+      );
+    }
+    assert.match(String(rOcrOk.json?.decisionReason), /authenticity/i);
+    assert.equal(/manual\s+(admin\s+)?review/i.test(JSON.stringify(rOcrOk.json)), false);
 
     // 15. Rate limit enforcement on POST /api/auth/identity/submit (10/min per Worker)
     let hitRateLimit = false;

@@ -388,7 +388,7 @@ async function runTests() {
       const selfie = await makeValidSelfie();
       const cnicBackSimple = await makeSyntheticTextImage(['SAMPLE BACK CARD', 'PAKISTAN']);
 
-      // 4a. Valid matching CNIC + future expiry -> LOCAL_OCR_EXTRACTION=PASS, EXPIRY=PASS, COMPARISON=PASS, STILL PENDING_REVIEW!
+      // 4a. Valid matching CNIC + future expiry -> all required local checks PASS -> APPROVED (Option A), paid checks stay PROVIDER_NOT_CONFIGURED
       seedPaidWorker('ocr-match');
       const matchSubmit = await idvMod.submitWorkerIdentityVerification({
         db,
@@ -409,15 +409,21 @@ async function runTests() {
       });
       assert.equal(matchSubmit.ok, true);
       if (matchSubmit.ok) {
-        assert.equal(matchSubmit.data.status, 'PENDING_REVIEW', 'OCR match must NEVER auto-approve');
+        assert.equal(matchSubmit.data.status, 'APPROVED', 'All passing local checks must approve under Option A');
         const byName = new Map(matchSubmit.data.checks.map((c) => [c.check, c]));
         assert.equal(byName.get('LOCAL_OCR_EXTRACTION')?.outcome, 'PASS');
         assert.equal(byName.get('DOCUMENT_EXPIRY_CHECK')?.outcome, 'PASS');
         assert.equal(byName.get('EXTRACTED_DETAILS_COMPARISON')?.outcome, 'PASS');
+        assert.equal(byName.get('FACE_MATCH')?.outcome, 'PROVIDER_NOT_CONFIGURED');
+        assert.equal(byName.get('DUPLICATE_FACE_DETECTION')?.outcome, 'PROVIDER_NOT_CONFIGURED');
+        assert.equal(byName.get('LIVENESS_DETECTION')?.outcome, 'PROVIDER_NOT_CONFIGURED');
+        assert.equal(byName.get('DOCUMENT_AUTHENTICITY')?.outcome, 'PROVIDER_NOT_CONFIGURED');
+        assert.match(matchSubmit.data.decisionReason, /authenticity/i);
         const serialized = JSON.stringify(matchSubmit.data);
         assert.equal(serialized.includes('42101-7654321-2'), false, 'CNIC must not appear in submit response');
         assert.equal(serialized.includes('4210176543212'), false, 'Normalized CNIC must not appear in submit response');
         assert.equal(serialized.includes('rawText'), false);
+        assert.equal(/manual\s+(admin\s+)?review/i.test(serialized), false);
       }
 
       // 4b. Mismatched details -> EXTRACTED_DETAILS_COMPARISON=FAIL (BLOCKING) -> RESUBMISSION_REQUIRED
@@ -487,7 +493,7 @@ async function runTests() {
         assert.equal(expChk?.severity, 'BLOCKING');
       }
 
-      // 4d. Missing fields -> LOCAL_OCR_EXTRACTION=INCONCLUSIVE, EXPIRY=INCONCLUSIVE, status=PENDING_REVIEW
+      // 4d. Missing fields -> LOCAL_OCR_EXTRACTION=INCONCLUSIVE, EXPIRY=INCONCLUSIVE, status=RESUBMISSION_REQUIRED
       const incompleteCnic = await makeSyntheticTextImage([
         'PAKISTAN',
         'Name: Nadia Qureshi'
@@ -512,10 +518,11 @@ async function runTests() {
       });
       assert.equal(partialSubmit.ok, true);
       if (partialSubmit.ok) {
-        assert.equal(partialSubmit.data.status, 'PENDING_REVIEW');
+        assert.equal(partialSubmit.data.status, 'RESUBMISSION_REQUIRED');
         const byName = new Map(partialSubmit.data.checks.map((c) => [c.check, c]));
         assert.equal(byName.get('LOCAL_OCR_EXTRACTION')?.outcome, 'INCONCLUSIVE');
         assert.equal(byName.get('DOCUMENT_EXPIRY_CHECK')?.outcome, 'INCONCLUSIVE');
+        assert.equal(/manual\s+(admin\s+)?review/i.test(JSON.stringify(partialSubmit.data)), false);
       }
 
       // 4e. Unreadable noisy image -> LOCAL_OCR_EXTRACTION=FAIL (BLOCKING) -> RESUBMISSION_REQUIRED
@@ -545,7 +552,7 @@ async function runTests() {
         assert.equal(ocrChk?.severity, 'BLOCKING');
       }
 
-      // 4f. Missing language data -> INCONCLUSIVE & PENDING_REVIEW (never crashes)
+      // 4f. Missing language data -> INCONCLUSIVE & RESUBMISSION_REQUIRED (never crashes)
       seedPaidWorker('ocr-missing-lang');
       const missingLangSubmit = await idvMod.submitWorkerIdentityVerification({
         db,
@@ -571,9 +578,10 @@ async function runTests() {
       });
       assert.equal(missingLangSubmit.ok, true);
       if (missingLangSubmit.ok) {
-        assert.equal(missingLangSubmit.data.status, 'PENDING_REVIEW');
+        assert.equal(missingLangSubmit.data.status, 'RESUBMISSION_REQUIRED');
         const ocrChk = missingLangSubmit.data.checks.find((c) => c.check === 'LOCAL_OCR_EXTRACTION');
         assert.equal(ocrChk?.outcome, 'INCONCLUSIVE');
+        assert.equal(/manual\s+(admin\s+)?review/i.test(JSON.stringify(missingLangSubmit.data)), false);
       }
     } finally {
       console.log = origLog;

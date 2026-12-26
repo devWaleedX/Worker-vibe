@@ -418,13 +418,13 @@ async function runTests() {
     assert.equal(submitRes.status, 200, `Submit failed: ${JSON.stringify(submitRes.json)}`);
     assert.notEqual(
       submitRes.json?.status,
-      'APPROVED',
-      'Identity submission must never auto-approve'
+      'PENDING_REVIEW',
+      'New submissions must never enter PENDING_REVIEW'
     );
-    assert.ok(
-      submitRes.json?.status === 'PENDING_REVIEW' ||
-        submitRes.json?.status === 'RESUBMISSION_REQUIRED',
-      `Unexpected submission status: ${String(submitRes.json?.status)}`
+    assert.equal(
+      submitRes.json?.status,
+      'RESUBMISSION_REQUIRED',
+      `Expected RESUBMISSION_REQUIRED when expiryDate is missing, got ${String(submitRes.json?.status)}`
     );
 
     // DB registration fee status must remain DEMO_COMPLETED / DEMO (never mutated to PAID)

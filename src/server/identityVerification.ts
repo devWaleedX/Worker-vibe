@@ -127,12 +127,31 @@ export interface LocalOcrExtractor {
   }): Promise<LocalOcrResult>;
 }
 
+export const REQUIRED_LOCAL_IDENTITY_CHECKS = [
+  'DOCUMENT_TYPE_VALIDATION',
+  'REQUIRED_IMAGES_PRESENT',
+  'IMAGE_QUALITY_VALIDATION',
+  'DUPLICATE_CNIC_REGISTRY_CHECK',
+  'EXISTING_ACCOUNT_DUPLICATE_CHECK',
+  'LOCAL_OCR_EXTRACTION',
+  'DOCUMENT_EXPIRY_CHECK',
+  'EXTRACTED_DETAILS_COMPARISON'
+] as const;
+
+export const PAID_PROVIDER_CHECK_NAMES = [
+  'FACE_MATCH',
+  'DUPLICATE_FACE_DETECTION',
+  'LIVENESS_DETECTION',
+  'DOCUMENT_AUTHENTICITY'
+] as const;
+
 export const unavailableLocalOcrExtractor: LocalOcrExtractor = {
   engineName: 'none',
   async extract(): Promise<LocalOcrResult> {
     return {
       status: 'UNAVAILABLE',
-      reason: 'No local OCR engine is configured; manual review is required.'
+      reason:
+        'No local OCR engine is configured. Automated verification could not be completed; please try resubmitting later.'
     };
   }
 };
@@ -1372,6 +1391,7 @@ export async function runAutomatedIdentityChecks(params: {
   documentCountry: string;
   documentNumberHash: string;
   documentNumberLast4: string;
+  hmacSecret?: string;
   documents: Array<{
     kind: IdentityDocumentKind;
     mimeType: IdentityDocumentMimeType;
@@ -1524,7 +1544,7 @@ export async function runAutomatedIdentityChecks(params: {
         check: 'LOCAL_OCR_EXTRACTION',
         outcome: 'INCONCLUSIVE',
         severity: 'ADVISORY',
-        reason: `Local OCR could not confidently read ${missingCoreFields.join(', ')}; manual review is required.`
+        reason: `Local OCR could not confidently read ${missingCoreFields.join(', ')}. Please upload clearer, well-lit document images and resubmit.`
       });
     }
   } else {
@@ -1536,7 +1556,7 @@ export async function runAutomatedIdentityChecks(params: {
     });
   }
 
-  // 7. Expiry checking (when reliably extracted)
+  // 7. Expiry checking (required valid future expiry date for supported document types)
   if (ocrResult.status === 'EXTRACTED' && ocrResult.fields.expiryDate) {
     const expiry = ocrResult.fields.expiryDate.trim();
     if (isValidCalendarDate(expiry)) {
@@ -1555,7 +1575,8 @@ export async function runAutomatedIdentityChecks(params: {
         check: 'DOCUMENT_EXPIRY_CHECK',
         outcome: 'INCONCLUSIVE',
         severity: 'ADVISORY',
-        reason: 'Extracted expiry date could not be parsed reliably; manual review required.'
+        reason:
+          'Extracted expiry date could not be parsed reliably. Please upload a clearer image showing the expiry date and resubmit.'
       });
     }
   } else {
@@ -1563,45 +1584,78 @@ export async function runAutomatedIdentityChecks(params: {
       check: 'DOCUMENT_EXPIRY_CHECK',
       outcome: 'INCONCLUSIVE',
       severity: 'ADVISORY',
-      reason: 'Document expiry date could not be reliably extracted; manual review required.'
+      reason:
+        'Document expiry date could not be reliably extracted. Please upload a clearer image showing the expiry date and resubmit.'
     });
   }
 
-  // 8. Extracted vs submitted details comparison
+  // 8. Extracted vs submitted details comparison (all core fields required; full doc number hashed in memory)
   if (ocrResult.status === 'EXTRACTED') {
     const mismatches: string[] = [];
+    const missingOrUnverifiedCore: string[] = [];
     const fields = ocrResult.fields;
-    let comparedCount = 0;
 
     if (fields.dateOfBirth && isValidCalendarDate(fields.dateOfBirth)) {
-      comparedCount += 1;
       if (fields.dateOfBirth !== params.dateOfBirth) {
         mismatches.push('date of birth');
       }
+    } else {
+      missingOrUnverifiedCore.push('date of birth');
     }
+
     if (fields.legalFullName && fields.legalFullName.trim().length >= 2) {
-      comparedCount += 1;
       const submittedNorm = normalizeCompareText(params.legalFullName);
       const extractedNorm = normalizeCompareText(fields.legalFullName);
       if (submittedNorm !== extractedNorm) {
         mismatches.push('legal full name');
       }
+    } else {
+      missingOrUnverifiedCore.push('legal full name');
     }
+
     if (fields.documentNumber && fields.documentNumber.trim().length >= 4) {
-      comparedCount += 1;
-      const cleanedExtracted = fields.documentNumber.replace(/[\s\-_.\/]+/g, '').toUpperCase();
-      if (!cleanedExtracted.endsWith(params.documentNumberLast4)) {
-        mismatches.push('document number');
+      let normalizedExtractedNumber: string | null = null;
+      try {
+        normalizedExtractedNumber = normalizeDocumentNumber(
+          params.documentType,
+          fields.documentNumber
+        );
+      } catch {
+        normalizedExtractedNumber = null;
       }
+
+      if (!normalizedExtractedNumber) {
+        missingOrUnverifiedCore.push('document number');
+      } else if (!params.hmacSecret) {
+        missingOrUnverifiedCore.push('document number verification');
+      } else {
+        const extractedHash = hashDocumentNumber(
+          params.hmacSecret,
+          params.documentCountry,
+          params.documentType,
+          normalizedExtractedNumber
+        );
+        const hex64 = /^[0-9a-f]{64}$/i;
+        const hashesMatch =
+          hex64.test(extractedHash) &&
+          hex64.test(params.documentNumberHash) &&
+          crypto.timingSafeEqual(
+            Buffer.from(extractedHash, 'hex'),
+            Buffer.from(params.documentNumberHash, 'hex')
+          );
+        if (!hashesMatch) {
+          mismatches.push('document number');
+        }
+      }
+    } else {
+      missingOrUnverifiedCore.push('document number');
     }
+
     if (fields.documentCountry && fields.documentCountry.trim().length >= 2) {
       const submittedCountry = normalizeCountryCodeOrName(params.documentCountry);
       const extractedCountry = normalizeCountryCodeOrName(fields.documentCountry);
-      if (submittedCountry && extractedCountry) {
-        comparedCount += 1;
-        if (submittedCountry !== extractedCountry) {
-          mismatches.push('issuing country');
-        }
+      if (submittedCountry && extractedCountry && submittedCountry !== extractedCountry) {
+        mismatches.push('issuing country');
       }
     }
 
@@ -1612,19 +1666,20 @@ export async function runAutomatedIdentityChecks(params: {
         severity: 'BLOCKING',
         reason: `Extracted document details do not match submitted ${mismatches.join(', ')}.`
       });
-    } else if (comparedCount > 0) {
-      checks.push({
-        check: 'EXTRACTED_DETAILS_COMPARISON',
-        outcome: 'PASS',
-        severity: 'ADVISORY',
-        reason: 'Available extracted fields matched submitted details. Manual or authoritative verification is still required.'
-      });
-    } else {
+    } else if (missingOrUnverifiedCore.length > 0) {
       checks.push({
         check: 'EXTRACTED_DETAILS_COMPARISON',
         outcome: 'INCONCLUSIVE',
         severity: 'ADVISORY',
-        reason: 'Insufficient OCR fields extracted to compare against submitted details.'
+        reason: `Local OCR could not verify required details (${missingOrUnverifiedCore.join(', ')}). Please upload clearer images showing all printed text and resubmit.`
+      });
+    } else {
+      checks.push({
+        check: 'EXTRACTED_DETAILS_COMPARISON',
+        outcome: 'PASS',
+        severity: 'ADVISORY',
+        reason:
+          'Extracted legal full name, date of birth, full normalized document number, and available issuing country matched submitted details. Note: local comparison does not prove government document authenticity, face matching, or liveness.'
       });
     }
   } else if (ocrResult.status === 'UNREADABLE') {
@@ -1639,13 +1694,14 @@ export async function runAutomatedIdentityChecks(params: {
       check: 'EXTRACTED_DETAILS_COMPARISON',
       outcome: 'INCONCLUSIVE',
       severity: 'ADVISORY',
-      reason: 'Detail comparison unavailable without local OCR extraction; manual review required.'
+      reason:
+        'Detail comparison could not be completed because local OCR extraction was unavailable or failed. Please try resubmitting later.'
     });
   }
 
   // 9. Paid-provider checks (ALWAYS inactive — never make paid API calls or fake success)
   const providerMessage =
-    'External paid verification provider is not configured. Manual Admin review is required.';
+    'External verification provider is not configured. No automated face match, duplicate face, liveness, or government document authenticity check was performed.';
   checks.push(
     {
       check: 'FACE_MATCH',
@@ -1677,48 +1733,78 @@ export async function runAutomatedIdentityChecks(params: {
 }
 
 /**
- * Automatic Decision Engine:
- * - Blocking FAIL (missing/malformed/expired/invalid/mismatch): RESUBMISSION_REQUIRED
- *   (or REJECTED if the maximum of 5 resubmissions has been exhausted).
- * - Any INCONCLUSIVE or PROVIDER_NOT_CONFIGURED check: PENDING_REVIEW.
- * - APPROVED only when EVERY SINGLE check (including authenticity & biometrics) PASSes.
- *   OCR and image quality alone can NEVER produce APPROVED.
+ * Automatic Local Decision Engine (Option A):
+ * - No PENDING_REVIEW outcome and no manual Admin review routing for new submissions.
+ * - Any blocking FAIL, or any missing/FAIL/INCONCLUSIVE required local check:
+ *   RESUBMISSION_REQUIRED (or REJECTED if the maximum of 5 resubmissions has been exhausted).
+ * - PROVIDER_NOT_CONFIGURED checks are preserved truthfully and ignored for approval gating.
+ * - APPROVED only when every required local verification check confidently PASSes.
  */
 export function evaluateIdentityDecision(params: {
   checks: readonly IdentityCheckResult[];
   nextResubmissionCount: number;
   maxResubmissions?: number;
 }): {
-  decision: Exclude<IdentityVerificationStatus, 'NOT_STARTED'>;
+  decision: 'APPROVED' | 'RESUBMISSION_REQUIRED' | 'REJECTED';
   reason: string;
 } {
   const maxResub = params.maxResubmissions ?? IDENTITY_MAX_RESUBMISSIONS;
+  const failureDecision: 'RESUBMISSION_REQUIRED' | 'REJECTED' =
+    params.nextResubmissionCount >= maxResub ? 'REJECTED' : 'RESUBMISSION_REQUIRED';
+
   const blockingFails = params.checks.filter(
     (c) => c.severity === 'BLOCKING' && c.outcome === 'FAIL'
   );
-
   if (blockingFails.length > 0) {
-    const decision =
-      params.nextResubmissionCount >= maxResub ? 'REJECTED' : 'RESUBMISSION_REQUIRED';
     return {
-      decision,
+      decision: failureDecision,
       reason: blockingFails.map((c) => c.reason).join(' ')
     };
   }
 
-  const allPassed =
-    params.checks.length > 0 && params.checks.every((c) => c.outcome === 'PASS');
-  if (allPassed) {
+  const requiredSet = new Set<string>(REQUIRED_LOCAL_IDENTITY_CHECKS);
+  const paidProviderSet = new Set<string>(PAID_PROVIDER_CHECK_NAMES);
+  const checkMap = new Map(params.checks.map((c) => [c.check, c]));
+
+  const nonPassingReasons: string[] = [];
+  const missingRequired: string[] = [];
+
+  for (const checkName of REQUIRED_LOCAL_IDENTITY_CHECKS) {
+    const result = checkMap.get(checkName);
+    if (!result) {
+      missingRequired.push(checkName);
+    } else if (result.outcome !== 'PASS') {
+      nonPassingReasons.push(result.reason);
+    }
+  }
+
+  for (const result of params.checks) {
+    if (requiredSet.has(result.check)) continue;
+    if (paidProviderSet.has(result.check) && result.outcome === 'PROVIDER_NOT_CONFIGURED') {
+      continue;
+    }
+    if (result.outcome !== 'PASS') {
+      nonPassingReasons.push(result.reason);
+    }
+  }
+
+  if (missingRequired.length > 0) {
+    nonPassingReasons.push(
+      `Required local verification checks did not complete: ${missingRequired.join(', ')}.`
+    );
+  }
+
+  if (nonPassingReasons.length > 0) {
     return {
-      decision: 'APPROVED',
-      reason: 'All required automated and provider checks passed.'
+      decision: failureDecision,
+      reason: nonPassingReasons.join(' ')
     };
   }
 
   return {
-    decision: 'PENDING_REVIEW',
+    decision: 'APPROVED',
     reason:
-      'Your identity documents were received and passed initial checks. Because automated authenticity and biometric verification are not configured, your submission is pending manual Admin review.'
+      'All required local identity verification checks passed. Disclosure: automated local approval does not prove government document authenticity, face matching, duplicate-face screening, or liveness because external verification providers are not configured.'
   };
 }
 
@@ -1816,21 +1902,22 @@ export async function submitWorkerIdentityVerification(params: {
   let documentNumberHash: string;
   let documentNumberLast4: string;
 
+  let hmacSecret: string;
+  try {
+    hmacSecret = getHmacSecret(params.deps);
+  } catch {
+    return {
+      ok: false,
+      status: 503,
+      code: 'IDENTITY_HASHING_NOT_CONFIGURED',
+      error: 'Identity verification service is not fully configured right now.'
+    };
+  }
+
   if (params.metadataInput) {
     const normalized = validateAndNormalizeIdentityMetadata(params.metadataInput, now);
     if (!normalized.ok) {
       return { ok: false, status: 400, code: 'INVALID_IDENTITY_INPUT', error: normalized.error };
-    }
-    let hmacSecret: string;
-    try {
-      hmacSecret = getHmacSecret(params.deps);
-    } catch {
-      return {
-        ok: false,
-        status: 503,
-        code: 'IDENTITY_HASHING_NOT_CONFIGURED',
-        error: 'Identity verification service is not fully configured right now.'
-      };
     }
 
     documentType = normalized.data.documentType;
@@ -2027,6 +2114,7 @@ export async function submitWorkerIdentityVerification(params: {
     documentCountry,
     documentNumberHash,
     documentNumberLast4,
+    hmacSecret,
     documents: docsForChecks,
     deps: params.deps
   });

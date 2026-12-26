@@ -466,19 +466,19 @@ export function getIdentityStatusMeta(
     case 'APPROVED':
       return {
         label: 'Approved',
-        headline: 'Your identity is verified',
+        headline: 'Your identity passed automated local verification',
         description:
-          'Your Worker identity verification has been approved. This status is permanent and cannot be reset by ordinary resubmissions.',
+          'All required local identity checks passed. Note: local automated approval does not prove government document authenticity, face matching, or liveness because external verification providers are not configured. This status is permanent and cannot be reset by ordinary resubmissions.',
         nextAction: 'You can return to your dashboard and continue onboarding.',
         tone: 'success'
       };
     case 'PENDING_REVIEW':
       return {
         label: 'Pending review',
-        headline: 'Submission received and awaiting manual review',
+        headline: 'Previous submission recorded under legacy review status',
         description:
-          'Your documents are encrypted and queued for manual review. Automated face matching, liveness, and government authenticity checks are not configured yet.',
-        nextAction: 'No further uploads are needed while your submission is under review.',
+          'This historical submission used an earlier pending status. New submissions are evaluated automatically using local verification checks; government authenticity, face matching, and liveness providers are not configured.',
+        nextAction: 'No further uploads are needed for this legacy record.',
         tone: 'info'
       };
     case 'RESUBMISSION_REQUIRED':

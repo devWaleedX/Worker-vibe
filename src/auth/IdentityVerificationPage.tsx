@@ -566,10 +566,12 @@ export function IdentityVerificationPage() {
         text: res.decisionReason
       });
       showToast(
-        res.status === 'PENDING_REVIEW'
-          ? 'Identity verification submitted for review.'
-          : 'Identity verification updated.',
-        res.status === 'PENDING_REVIEW' || res.status === 'APPROVED' ? 'success' : 'error'
+        res.status === 'APPROVED'
+          ? 'Identity passed automated local verification.'
+          : res.status === 'RESUBMISSION_REQUIRED'
+            ? 'Updates required before verification can pass.'
+            : 'Identity verification updated.',
+        res.status === 'APPROVED' ? 'success' : 'error'
       );
       await handleRefreshHistory();
       await refreshUser().catch(() => null);
@@ -696,10 +698,11 @@ export function IdentityVerificationPage() {
               <p className="mt-0.5 text-slate-300">JPEG, PNG, or WebP · Max 5 MB per image</p>
             </div>
             <div>
-              <p className="font-semibold text-white">Review process</p>
+              <p className="font-semibold text-white">Verification process</p>
               <p className="mt-0.5 text-slate-300">
-                Automated authenticity and biometric checks are not yet active. Eligible
-                submissions are routed to manual review.
+                Submissions are evaluated automatically using local document and OCR checks.
+                Local approval does not prove government document authenticity, face matching, or
+                liveness (external providers are not configured).
               </p>
             </div>
             <p className="pt-2 text-[11px] font-medium text-white/60">

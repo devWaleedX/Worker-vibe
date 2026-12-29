@@ -11,6 +11,10 @@ import {
   normalizeCountryCodeOrNull
 } from './ocr/countryRegistry.ts';
 import {
+  GENERIC_DOCUMENT_PROFILE_ID,
+  resolveDocumentProfile
+} from './ocr/documentProfiles.ts';
+import {
   isRemoteOrUnsupportedOcrPath,
   resolveUnifiedLocalLangDir,
   resolveVerifiedLanguagePlan,
@@ -19,10 +23,16 @@ import {
 } from './ocr/languagePackManager.ts';
 import { parsePassportMrz } from './ocr/mrzParser.ts';
 import {
+  detectDominantNameScript,
   normalizeMixedScriptNumericText,
   normalizeUnicodeComparisonText,
-  normalizeUnicodeDisplayText
+  normalizeUnicodeDisplayText,
+  normalizeUrduForLabelMatch
 } from './ocr/multilingualNormalizer.ts';
+import {
+  normalizePakistanCnicNumber,
+  textHasUrduPakistanCnicMarkers
+} from './ocr/profiles/pkNationalId.ts';
 import type {
   ExtractedFieldProvenance,
   GlobalOcrExtractRequest,
@@ -41,7 +51,19 @@ export const LOCAL_OCR_DEFAULT_TIMEOUT_MS = 20_000;
 export const LOCAL_OCR_MIN_READABLE_CHARS = 4;
 export const LOCAL_OCR_MIN_READABLE_CONFIDENCE = 25;
 export const LOCAL_OCR_MIN_FIELD_CONFIDENCE = 0.5;
+export const LOCAL_OCR_MIN_DOCUMENT_NUMBER_CONFIDENCE = 0.65;
+export const LOCAL_OCR_MIN_DATE_CONFIDENCE = 0.6;
+export const LOCAL_OCR_MIN_NAME_CONFIDENCE = 0.6;
+export const LOCAL_OCR_MIN_COUNTRY_CONFIDENCE = 0.55;
 export const LOCAL_OCR_MAX_INPUT_BYTES = IDENTITY_MAX_FILE_SIZE_BYTES;
+export const LOCAL_OCR_MAX_DIMENSION = 3200;
+export const LOCAL_OCR_MAX_PREPROCESSED_PIXELS = 8_000_000;
+export const LOCAL_OCR_MIN_UPSCALE_LONG_EDGE = 1200;
+export const LOCAL_OCR_UPSCALE_TARGET_LONG_EDGE = 1600;
+const LOCAL_OCR_MIN_FALLBACK_BUDGET_MS = 2500;
+const LOCAL_OCR_LOW_CONTRAST_STDDEV = 48;
+const LOCAL_OCR_LOW_RANGE_THRESHOLD = 180;
+const LOCAL_OCR_ORIENTATION_RETRY_CONFIDENCE_CEILING = 65;
 
 const requireFromHere = createRequire(import.meta.url);
 
@@ -73,6 +95,8 @@ export interface LocalOcrOptions {
   maxQueueSize?: number;
   jobTimeoutMs?: number;
   minFieldConfidence?: number;
+  enableAlternatePsmFallback?: boolean;
+  enableOrientationFallback?: boolean;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -287,13 +311,90 @@ function formatIsoDate(year: number, month: number, day: number): string | null 
   return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
 }
 
+const DIGIT_CONFUSABLE_CHARS = 'OoQIl|SB';
+
+function correctNumericDigitConfusables(segment: string): { value: string; correctedCount: number } {
+  let correctedCount = 0;
+  let out = '';
+  for (const ch of segment) {
+    if (ch === 'O' || ch === 'o' || ch === 'Q') {
+      out += '0';
+      correctedCount++;
+    } else if (ch === 'I' || ch === 'l' || ch === '|') {
+      out += '1';
+      correctedCount++;
+    } else if (ch === 'S') {
+      out += '5';
+      correctedCount++;
+    } else if (ch === 'B') {
+      out += '8';
+      correctedCount++;
+    } else {
+      out += ch;
+    }
+  }
+  return { value: out, correctedCount };
+}
+
+function countAsciiDigits(text: string): number {
+  let count = 0;
+  for (const ch of text) {
+    if (ch >= '0' && ch <= '9') count++;
+  }
+  return count;
+}
+
+const NUMERIC_DATE_CANDIDATE_REGEX = new RegExp(
+  `\\b([\\d${DIGIT_CONFUSABLE_CHARS}]{1,4})\\s*([-/.])\\s*([\\d${DIGIT_CONFUSABLE_CHARS}]{1,2})\\s*\\2\\s*([\\d${DIGIT_CONFUSABLE_CHARS}]{1,4})\\b`,
+  'g'
+);
+
+function parseStrictNumericDateToken(
+  rawMatch: string,
+  minYear: number,
+  maxYear: number
+): string | null {
+  const cleaned = rawMatch.replace(/\s+/g, '');
+  const parts = cleaned.split(/[-/.]/);
+  if (parts.length !== 3) return null;
+  const joined = parts.join('');
+  if (joined.length < 6 || joined.length > 8) return null;
+
+  const digitCount = countAsciiDigits(joined);
+  const { value: correctedJoined, correctedCount } = correctNumericDigitConfusables(joined);
+  if (correctedCount === 0 || correctedCount > 3 || digitCount < 5) {
+    return null;
+  }
+  if (!/^\d+$/.test(correctedJoined)) return null;
+
+  const p1 = Number(correctNumericDigitConfusables(parts[0]).value);
+  const p2 = Number(correctNumericDigitConfusables(parts[1]).value);
+  const p3 = Number(correctNumericDigitConfusables(parts[2]).value);
+
+  // YYYY-MM-DD
+  if (parts[0].length === 4 && p1 >= minYear && p1 <= maxYear) {
+    return formatIsoDate(p1, p2, p3);
+  }
+  // DD-MM-YYYY (or unambiguous MM-DD-YYYY when second > 12)
+  if (parts[2].length === 4 && p3 >= minYear && p3 <= maxYear) {
+    if (p1 >= 1 && p1 <= 31 && p2 >= 1 && p2 <= 12) {
+      return formatIsoDate(p3, p2, p1);
+    }
+    if (p1 >= 1 && p1 <= 12 && p2 > 12 && p2 <= 31) {
+      return formatIsoDate(p3, p1, p2);
+    }
+  }
+  return null;
+}
+
 export function parseOcrDateToIso(
   raw: string | null | undefined,
   kind: 'dob' | 'expiry'
 ): string | null {
   if (typeof raw !== 'string') return null;
-  const text = normalizeMixedScriptNumericText(raw).toUpperCase().replace(/\s+/g, ' ').trim();
-  if (!text) return null;
+  const normalizedRaw = normalizeMixedScriptNumericText(raw).replace(/\s+/g, ' ').trim();
+  if (!normalizedRaw) return null;
+  const text = normalizedRaw.toUpperCase();
 
   const minYear = kind === 'dob' ? 1900 : 1990;
   const maxYear = kind === 'dob' ? new Date().getUTCFullYear() : 2100;
@@ -348,6 +449,15 @@ export function parseOcrDateToIso(
     }
   }
 
+  // Narrow OCR digit-confusable fallback strictly inside numeric-separated dates
+  // (never alters alphabetic month names or unrelated text).
+  const candidateRegex = new RegExp(NUMERIC_DATE_CANDIDATE_REGEX.source, 'g');
+  let numMatch: RegExpExecArray | null;
+  while ((numMatch = candidateRegex.exec(normalizedRaw)) !== null) {
+    const parsed = parseStrictNumericDateToken(numMatch[0], minYear, maxYear);
+    if (parsed) return parsed;
+  }
+
   return null;
 }
 
@@ -359,6 +469,9 @@ export function parseOcrDateToIso(
 
 const NAME_STOP_WORDS =
   /\b(FATHER|FATHER'S|HUSBAND|MOTHER|DATE|DOB|BIRTH|EXPIR|ISSUE|GENDER|SEX|COUNTRY|NATIONALITY|IDENTITY|CARD|PASSPORT|LICEN[CS]E|REPUBLIC|ISLAMIC|GOVERNMENT|SIGNATURE|ADDRESS|HOLDER|NUMBER|NO\b)\b/i;
+
+const URDU_NAME_STOP_WORDS =
+  /(?:والد|شوہر|والدہ|سرپرست|تاریخ|پیدائش|ولادت|اجراء|اجرا|تنسیخ|میعاد|شناختی|کارڈ|پاکستان|حکومت|اسلامی|جمہوریہ|جنس|ملک|قومیت|دستخط|پتہ|نمبر)/;
 
 const UNICODE_LETTER_REGEX = /\p{L}/gu;
 const VALID_UNICODE_NAME_REGEX = /^[\p{L}\p{M}][\p{L}\p{M}\s'’\-]*[\p{L}\p{M}]$/u;
@@ -442,155 +555,647 @@ export function compareIdentityNames(
 
 export function cleanExtractedName(raw: string): string | null {
   const cleaned = normalizeUnicodeDisplayText(raw)
-    .replace(/[|_:;,."`~^]+/g, ' ')
+    .replace(/[|_:;,."`~^\u060C\u061B\u06D4]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   if (cleaned.length < 2 || cleaned.length > 100) return null;
   if (!hasSufficientUnicodeLetters(cleaned)) return null;
   if (!VALID_UNICODE_NAME_REGEX.test(cleaned)) return null;
   if (NAME_STOP_WORDS.test(cleaned)) return null;
+  if (URDU_NAME_STOP_WORDS.test(normalizeUrduForLabelMatch(cleaned))) return null;
   return cleaned;
 }
 
-function getInlineValueAfterLabel(lines: readonly string[], labelRegex: RegExp): string | null {
+export interface OcrWordConfidence {
+  text: string;
+  confidence: number | null; // Tesseract 0..100 scale, or null when missing/invalid
+  lineIndex?: number;
+}
+
+export interface OcrLineConfidence {
+  text: string;
+  confidence: number | null; // Tesseract 0..100 scale, or null when missing/invalid
+  words: OcrWordConfidence[];
+}
+
+function sanitizeConfidencePercent(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return Math.max(0, Math.min(100, value));
+}
+
+function toUnitConfidence(percent: number | null): number | null {
+  if (percent === null || !Number.isFinite(percent)) return null;
+  return Number((Math.max(0, Math.min(100, percent)) / 100).toFixed(3));
+}
+
+/**
+ * Safely extracts line-level and word-level confidence values from Tesseract.js v7
+ * structured `data.blocks` output. Never invents confidence values when missing.
+ */
+export function extractOcrLinesFromTesseractBlocks(blocks: unknown): OcrLineConfidence[] {
+  if (!Array.isArray(blocks)) return [];
+  const extracted: OcrLineConfidence[] = [];
+
+  for (const block of blocks) {
+    const paragraphs = (block as { paragraphs?: unknown })?.paragraphs;
+    if (!Array.isArray(paragraphs)) continue;
+    for (const paragraph of paragraphs) {
+      const lines = (paragraph as { lines?: unknown })?.lines;
+      if (!Array.isArray(lines)) continue;
+      for (const line of lines) {
+        const lineText =
+          typeof (line as { text?: unknown })?.text === 'string'
+            ? (line as { text: string }).text.trim()
+            : '';
+        if (!lineText) continue;
+        const lineIndex = extracted.length;
+        const lineConfidence = sanitizeConfidencePercent(
+          (line as { confidence?: unknown })?.confidence
+        );
+        const rawWords = (line as { words?: unknown })?.words;
+        const words: OcrWordConfidence[] = [];
+        if (Array.isArray(rawWords)) {
+          for (const w of rawWords) {
+            const wordText =
+              typeof (w as { text?: unknown })?.text === 'string'
+                ? (w as { text: string }).text.trim()
+                : '';
+            if (!wordText) continue;
+            words.push({
+              text: wordText,
+              confidence: sanitizeConfidencePercent(
+                (w as { confidence?: unknown })?.confidence
+              ),
+              lineIndex
+            });
+          }
+        }
+        extracted.push({
+          text: lineText,
+          confidence: lineConfidence,
+          words
+        });
+      }
+    }
+  }
+
+  return extracted;
+}
+
+function normalizeMatchToken(text: string): string {
+  return normalizeUnicodeComparisonText(text).replace(/[^\p{L}\p{N}]/gu, '');
+}
+
+function tokenizeMatchText(text: string): string[] {
+  return normalizeUnicodeComparisonText(text)
+    .split(/[^\p{L}\p{N}]+/gu)
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0);
+}
+
+interface LabelValueCandidate {
+  value: string;
+  lineIndex: number;
+  afterCharIndex: number;
+}
+
+function getCandidateValuesAfterLabel(
+  lines: readonly string[],
+  labelRegex: RegExp
+): LabelValueCandidate[] {
+  const results: LabelValueCandidate[] = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
     const match = labelRegex.exec(line);
     if (!match) continue;
-    const inline = line.slice(match.index + match[0].length).replace(/^[\s:;|\-.,]+/, '').trim();
+    const afterCharIndex = match.index + match[0].length;
+    const inline = line.slice(afterCharIndex).replace(/^[\s:;|\-.,]+/, '').trim();
     if (inline.length >= 2) {
-      return inline;
+      results.push({ value: inline, lineIndex: i, afterCharIndex });
+      continue;
     }
     if (i + 1 < lines.length) {
       const next = lines[i + 1].trim();
       if (next.length >= 2) {
-        return next;
+        results.push({ value: next, lineIndex: i + 1, afterCharIndex: 0 });
       }
     }
   }
-  return null;
+  return results;
 }
 
-function extractDocumentNumberWithSource(
-  documentType: IdentityDocumentType,
-  text: string,
-  lines: readonly string[]
-): { value: string; source: Extract<OcrFieldSource, 'country_pattern' | 'labeled_text'> } | null {
-  const normalizedText = normalizeMixedScriptNumericText(text);
-  const normalizedLines = lines.map((line) => normalizeMixedScriptNumericText(line));
+/**
+ * Resolves measured word-level or line-level confidence (0..1) for a matched raw substring.
+ * - Uses the MINIMUM confidence across all matched value words so a single garbled digit or
+ *   surname cannot hide behind a high average.
+ * - Falls back to line-level confidence only when explicitly present on the matched source line.
+ * - Returns null when neither word nor line confidence is provided (never invents confidence).
+ */
+function resolveConfidenceForSpan(params: {
+  ocrLines: readonly OcrLineConfidence[];
+  rawLineText: string;
+  rawValueSpan: string;
+  lineIndex?: number;
+  afterCharIndex?: number;
+}): number | null {
+  const { ocrLines, rawLineText, rawValueSpan, lineIndex, afterCharIndex = 0 } = params;
+  if (ocrLines.length === 0) return null;
 
-  if (documentType === 'NATIONAL_ID') {
-    // Pakistani CNIC pattern: XXXXX-XXXXXXX-X
-    const cnicMatch = /\b(\d{5})\s*-\s*(\d{7})\s*-\s*(\d)\b|\b(\d{5})(\d{7})(\d)\b/.exec(
-      normalizedText
-    );
-    if (cnicMatch) {
-      const p1 = cnicMatch[1] ?? cnicMatch[4];
-      const p2 = cnicMatch[2] ?? cnicMatch[5];
-      const p3 = cnicMatch[3] ?? cnicMatch[6];
-      return { value: `${p1}-${p2}-${p3}`, source: 'country_pattern' };
+  const targetLineNorm = normalizeMatchToken(rawLineText);
+  const valueTokens = tokenizeMatchText(rawValueSpan);
+  const compactValue = normalizeMatchToken(rawValueSpan);
+
+  let matchedLine: OcrLineConfidence | undefined;
+  if (lineIndex !== undefined && lineIndex >= 0 && lineIndex < ocrLines.length) {
+    const candidate = ocrLines[lineIndex];
+    if (normalizeMatchToken(candidate.text) === targetLineNorm) {
+      matchedLine = candidate;
     }
-    const labeled = getInlineValueAfterLabel(
-      normalizedLines,
-      /\b(?:identity\s*(?:number|no\.?)|cnic\s*(?:number|no\.?)?|id\s*(?:number|no\.?)|document\s*(?:number|no\.?))/i
-    );
-    if (labeled) {
-      const token = /([A-Z0-9][A-Z0-9-]{4,23})/i.exec(labeled);
-      if (token && /\d{4,}/.test(token[1])) {
-        return { value: token[1].toUpperCase(), source: 'labeled_text' };
+  }
+  if (!matchedLine && targetLineNorm.length > 0) {
+    matchedLine = ocrLines.find((l) => normalizeMatchToken(l.text) === targetLineNorm);
+  }
+  if (!matchedLine && compactValue.length > 0) {
+    matchedLine = ocrLines.find((l) => normalizeMatchToken(l.text).includes(compactValue));
+  }
+  if (!matchedLine) return null;
+
+  if (matchedLine.words.length > 0 && valueTokens.length > 0) {
+    // Skip words appearing strictly inside the label prefix when afterCharIndex > 0.
+    let startWordIdx = 0;
+    if (afterCharIndex > 0) {
+      const labelPrefix = rawLineText.slice(0, afterCharIndex);
+      const labelTokenCount = tokenizeMatchText(labelPrefix).length;
+      if (labelTokenCount > 0 && labelTokenCount < matchedLine.words.length) {
+        startWordIdx = labelTokenCount;
       }
     }
-    return null;
+
+    const searchWords = matchedLine.words.slice(startWordIdx);
+    const matchedWordConfidences: Array<number | null> = [];
+    const matchedWordIndices = new Set<number>();
+
+    // First try direct token-to-word matching (or single word containing the token).
+    for (const token of valueTokens) {
+      let foundIdx = -1;
+      for (let wi = 0; wi < searchWords.length; wi++) {
+        if (matchedWordIndices.has(wi)) continue;
+        const wNorm = normalizeMatchToken(searchWords[wi].text);
+        if (!wNorm) continue;
+        if (wNorm === token) {
+          foundIdx = wi;
+          break;
+        }
+      }
+      if (foundIdx === -1) {
+        for (let wi = 0; wi < searchWords.length; wi++) {
+          if (matchedWordIndices.has(wi)) continue;
+          const wNorm = normalizeMatchToken(searchWords[wi].text);
+          if (!wNorm) continue;
+          if (wNorm.includes(token) || (wNorm.length >= 2 && token.includes(wNorm))) {
+            foundIdx = wi;
+            break;
+          }
+        }
+      }
+      if (foundIdx !== -1) {
+        matchedWordIndices.add(foundIdx);
+        matchedWordConfidences.push(searchWords[foundIdx].confidence);
+      }
+    }
+
+    // Handle values split across multiple OCR words (e.g. "35202" "-" "1234567" "-" "1")
+    if (matchedWordConfidences.length === 0 && compactValue.length >= 2) {
+      let combined = '';
+      for (let wi = 0; wi < searchWords.length; wi++) {
+        const wNorm = normalizeMatchToken(searchWords[wi].text);
+        if (!wNorm) continue;
+        if (compactValue.includes(wNorm)) {
+          matchedWordConfidences.push(searchWords[wi].confidence);
+          combined += wNorm;
+          if (combined.length >= compactValue.length) break;
+        }
+      }
+    }
+
+    if (matchedWordConfidences.length > 0) {
+      const allFinite = matchedWordConfidences.every(
+        (c): c is number => typeof c === 'number' && Number.isFinite(c)
+      );
+      if (allFinite) {
+        return toUnitConfidence(Math.min(...(matchedWordConfidences as number[])));
+      }
+      // If any matched word is missing confidence, only fall back to explicit line confidence.
+      return toUnitConfidence(matchedLine.confidence);
+    }
+  }
+
+  return toUnitConfidence(matchedLine.confidence);
+}
+
+interface FieldCandidate<T> {
+  value: T;
+  source: OcrFieldSource;
+  rawLineText: string;
+  rawValueSpan: string;
+  lineIndex: number;
+  afterCharIndex: number;
+  confidence: number | null;
+}
+
+type ConflictableIdentityField =
+  | 'legalFullName'
+  | 'dateOfBirth'
+  | 'documentNumber'
+  | 'expiryDate'
+  | 'documentCountry';
+
+function resolveConfidenceForCandidate(
+  candidate: { rawLineText: string; rawValueSpan: string; lineIndex: number; afterCharIndex: number },
+  hasWordLineData: boolean,
+  ocrLines: readonly OcrLineConfidence[],
+  legacyPageConfidence: number | null
+): number | null {
+  if (!hasWordLineData) {
+    return legacyPageConfidence;
+  }
+  return resolveConfidenceForSpan({
+    ocrLines,
+    rawLineText: candidate.rawLineText,
+    rawValueSpan: candidate.rawValueSpan,
+    lineIndex: candidate.lineIndex,
+    afterCharIndex: candidate.afterCharIndex
+  });
+}
+
+function normalizeDocNumberForConflictCheck(value: string): string {
+  return value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+function extractDocumentNumberCandidates(
+  documentType: IdentityDocumentType,
+  lines: readonly string[]
+): Array<Omit<FieldCandidate<string>, 'confidence'>> {
+  const candidates: Array<Omit<FieldCandidate<string>, 'confidence'>> = [];
+
+  if (documentType === 'NATIONAL_ID') {
+    const dashedNumericRegex = new RegExp(
+      `\\b([\\d${DIGIT_CONFUSABLE_CHARS}]{5})\\s*-\\s*([\\d${DIGIT_CONFUSABLE_CHARS}]{7})\\s*-\\s*([\\d${DIGIT_CONFUSABLE_CHARS}])\\b`,
+      'g'
+    );
+    const plainThirteenRegex = /\b(\d{5})(\d{7})(\d)\b/g;
+
+    for (let i = 0; i < lines.length; i++) {
+      const rawLine = lines[i];
+      const normalizedLine = normalizeMixedScriptNumericText(rawLine);
+
+      let m: RegExpExecArray | null;
+      const dRegex = new RegExp(dashedNumericRegex.source, 'g');
+      while ((m = dRegex.exec(normalizedLine)) !== null) {
+        const rawJoined = `${m[1]}${m[2]}${m[3]}`;
+        const { value: corrected, correctedCount } = correctNumericDigitConfusables(rawJoined);
+        // Narrow digit correction: require at most 2 substitutions out of 13 positions.
+        if (correctedCount > 2 || !/^\d{13}$/.test(corrected)) continue;
+        const formatted = `${corrected.slice(0, 5)}-${corrected.slice(5, 12)}-${corrected.slice(12)}`;
+        candidates.push({
+          value: formatted,
+          source: 'country_pattern',
+          rawLineText: rawLine,
+          rawValueSpan: m[0],
+          lineIndex: i,
+          afterCharIndex: 0
+        });
+      }
+
+      const pRegex = new RegExp(plainThirteenRegex.source, 'g');
+      while ((m = pRegex.exec(normalizedLine)) !== null) {
+        candidates.push({
+          value: `${m[1]}-${m[2]}-${m[3]}`,
+          source: 'country_pattern',
+          rawLineText: rawLine,
+          rawValueSpan: m[0],
+          lineIndex: i,
+          afterCharIndex: 0
+        });
+      }
+    }
+
+    const labelCandidates = getCandidateValuesAfterLabel(
+      lines,
+      /\b(?:identity\s*(?:number|no\.?)|cnic\s*(?:number|no\.?)?|id\s*(?:number|no\.?)|document\s*(?:number|no\.?))/i
+    );
+    const exactDashedPattern = new RegExp(
+      `^[\\d${DIGIT_CONFUSABLE_CHARS}]{5}-[\\d${DIGIT_CONFUSABLE_CHARS}]{7}-[\\d${DIGIT_CONFUSABLE_CHARS}]$`
+    );
+    for (const lc of labelCandidates) {
+      const normVal = normalizeMixedScriptNumericText(lc.value);
+      const token = /([A-Z0-9][A-Z0-9-]{4,23})/i.exec(normVal);
+      if (token && /\d{4,}/.test(token[1])) {
+        if (exactDashedPattern.test(token[1])) {
+          const compact = token[1].replace(/-/g, '');
+          const { correctedCount } = correctNumericDigitConfusables(compact);
+          if (correctedCount <= 2) {
+            // Already extracted (with narrow digit correction if needed) by dashedNumericRegex.
+            continue;
+          }
+        }
+        candidates.push({
+          value: token[1].toUpperCase(),
+          source: 'labeled_text',
+          rawLineText: lines[lc.lineIndex],
+          rawValueSpan: token[1],
+          lineIndex: lc.lineIndex,
+          afterCharIndex: lc.afterCharIndex
+        });
+      }
+    }
+    return candidates;
   }
 
   if (documentType === 'PASSPORT') {
-    const labeled = getInlineValueAfterLabel(
-      normalizedLines,
+    const labelCandidates = getCandidateValuesAfterLabel(
+      lines,
       /\b(?:passport\s*(?:number|no\.?)|document\s*(?:number|no\.?))/i
     );
-    if (labeled) {
-      const token = /([A-Z0-9]{5,20})/i.exec(labeled);
+    for (const lc of labelCandidates) {
+      const normVal = normalizeMixedScriptNumericText(lc.value);
+      const token = /([A-Z0-9]{5,20})/i.exec(normVal);
       if (token && /\d{3,}/.test(token[1])) {
-        return { value: token[1].toUpperCase(), source: 'labeled_text' };
+        candidates.push({
+          value: token[1].toUpperCase(),
+          source: 'labeled_text',
+          rawLineText: lines[lc.lineIndex],
+          rawValueSpan: token[1],
+          lineIndex: lc.lineIndex,
+          afterCharIndex: lc.afterCharIndex
+        });
       }
     }
-    return null;
+    return candidates;
   }
 
   // DRIVERS_LICENSE
-  const labeled = getInlineValueAfterLabel(
-    normalizedLines,
+  const labelCandidates = getCandidateValuesAfterLabel(
+    lines,
     /\b(?:licen[cs]e\s*(?:number|no\.?)|dl\s*(?:number|no\.?)|driving\s*licen[cs]e\s*(?:number|no\.?)|document\s*(?:number|no\.?))/i
   );
-  if (labeled) {
-    const token = /([A-Z0-9][A-Z0-9-]{3,23})/i.exec(labeled);
+  for (const lc of labelCandidates) {
+    const normVal = normalizeMixedScriptNumericText(lc.value);
+    const token = /([A-Z0-9][A-Z0-9-]{3,23})/i.exec(normVal);
     if (token && /\d{2,}/.test(token[1])) {
-      return { value: token[1].toUpperCase(), source: 'labeled_text' };
+      candidates.push({
+        value: token[1].toUpperCase(),
+        source: 'labeled_text',
+        rawLineText: lines[lc.lineIndex],
+        rawValueSpan: token[1],
+        lineIndex: lc.lineIndex,
+        afterCharIndex: lc.afterCharIndex
+      });
     }
   }
-  return null;
+  return candidates;
 }
 
-function extractName(
+function extractNameCandidates(
   documentType: IdentityDocumentType,
   lines: readonly string[]
-): string | null {
-  // Filter out father/husband/mother lines before matching generic "Name"
-  const safeLines = lines.filter(
-    (line) => !/\b(father|husband|mother|guardian)\b/i.test(line)
-  );
+): Array<Omit<FieldCandidate<string>, 'confidence'>> {
+  const candidates: Array<Omit<FieldCandidate<string>, 'confidence'>> = [];
+  // Keep original line indices so word/line confidence maps accurately!
+  const safeLineEntries = lines
+    .map((text, index) => ({ text, index }))
+    .filter((entry) => !/\b(father|husband|mother|guardian)\b/i.test(entry.text));
 
-  // Explicit full/legal/holder name first
-  const explicitVal = getInlineValueAfterLabel(
-    safeLines,
-    /\b(?:legal\s*full\s*name|full\s*name|holder\s*name|applicant\s*name|name)\b/i
-  );
-  if (explicitVal) {
-    const cleaned = cleanExtractedName(explicitVal);
-    if (cleaned) return cleaned;
+  const nameLabelRegex = /\b(?:legal\s*full\s*name|full\s*name|holder\s*name|applicant\s*name|name)\b/i;
+  for (let sIdx = 0; sIdx < safeLineEntries.length; sIdx++) {
+    const entry = safeLineEntries[sIdx];
+    const line = entry.text.trim();
+    const match = nameLabelRegex.exec(line);
+    if (!match) continue;
+    const afterCharIndex = match.index + match[0].length;
+    const inline = line.slice(afterCharIndex).replace(/^[\s:;|\-.,]+/, '').trim();
+    if (inline.length >= 2) {
+      const cleaned = cleanExtractedName(inline);
+      if (cleaned) {
+        candidates.push({
+          value: cleaned,
+          source: 'labeled_text',
+          rawLineText: lines[entry.index],
+          rawValueSpan: inline,
+          lineIndex: entry.index,
+          afterCharIndex
+        });
+        continue;
+      }
+    }
+    if (sIdx + 1 < safeLineEntries.length && safeLineEntries[sIdx + 1].index === entry.index + 1) {
+      const nextEntry = safeLineEntries[sIdx + 1];
+      const cleaned = cleanExtractedName(nextEntry.text);
+      if (cleaned) {
+        candidates.push({
+          value: cleaned,
+          source: 'labeled_text',
+          rawLineText: lines[nextEntry.index],
+          rawValueSpan: nextEntry.text,
+          lineIndex: nextEntry.index,
+          afterCharIndex: 0
+        });
+      }
+    }
   }
 
-  if (documentType === 'PASSPORT') {
-    const surnameRaw = getInlineValueAfterLabel(safeLines, /\b(?:surname|last\s*name)\b/i);
-    const givenRaw = getInlineValueAfterLabel(safeLines, /\b(?:given\s*names?|first\s*name)\b/i);
-    const surname = surnameRaw ? cleanExtractedName(surnameRaw) : null;
-    const given = givenRaw ? cleanExtractedName(givenRaw) : null;
-    if (given && surname) return `${given} ${surname}`;
-    if (surname) return surname;
-    if (given) return given;
+  if (candidates.length === 0 && documentType === 'PASSPORT') {
+    const safeLines = safeLineEntries.map((e) => e.text);
+    const surnameHits = getCandidateValuesAfterLabel(safeLines, /\b(?:surname|last\s*name)\b/i);
+    const givenHits = getCandidateValuesAfterLabel(safeLines, /\b(?:given\s*names?|first\s*name)\b/i);
+    const surnameHit = surnameHits[0];
+    const givenHit = givenHits[0];
+    const surnameVal = surnameHit ? cleanExtractedName(surnameHit.value) : null;
+    const givenVal = givenHit ? cleanExtractedName(givenHit.value) : null;
+    if (givenVal && surnameVal && givenHit && surnameHit) {
+      const origGivenIdx = safeLineEntries[givenHit.lineIndex].index;
+      candidates.push({
+        value: `${givenVal} ${surnameVal}`,
+        source: 'labeled_text',
+        rawLineText: lines[origGivenIdx],
+        rawValueSpan: givenHit.value,
+        lineIndex: origGivenIdx,
+        afterCharIndex: givenHit.afterCharIndex
+      });
+    } else if (surnameVal && surnameHit) {
+      const origIdx = safeLineEntries[surnameHit.lineIndex].index;
+      candidates.push({
+        value: surnameVal,
+        source: 'labeled_text',
+        rawLineText: lines[origIdx],
+        rawValueSpan: surnameHit.value,
+        lineIndex: origIdx,
+        afterCharIndex: surnameHit.afterCharIndex
+      });
+    } else if (givenVal && givenHit) {
+      const origIdx = safeLineEntries[givenHit.lineIndex].index;
+      candidates.push({
+        value: givenVal,
+        source: 'labeled_text',
+        rawLineText: lines[origIdx],
+        rawValueSpan: givenHit.value,
+        lineIndex: origIdx,
+        afterCharIndex: givenHit.afterCharIndex
+      });
+    }
   }
 
-  return null;
+  return candidates;
 }
 
-function extractCountryWithSource(
+function extractCountryCandidates(
   text: string,
   lines: readonly string[]
-): { value: string; source: Extract<OcrFieldSource, 'country_pattern' | 'labeled_text'> } | null {
-  const labeled = getInlineValueAfterLabel(
+): Array<Omit<FieldCandidate<string>, 'confidence'>> {
+  const candidates: Array<OcrFieldCandidate> = [];
+  const labelHits = getCandidateValuesAfterLabel(
     lines,
     /\b(?:issuing\s*country|country\s*of\s*stay|country|nationality)\b/i
   );
-  if (labeled) {
-    const normalized = normalizeCountryCodeOrNull(labeled);
-    if (normalized) return { value: normalized, source: 'labeled_text' };
+  for (const hit of labelHits) {
+    const normalized = normalizeCountryCodeOrNull(hit.value);
+    if (normalized) {
+      candidates.push({
+        value: normalized,
+        source: 'labeled_text',
+        rawLineText: lines[hit.lineIndex],
+        rawValueSpan: hit.value,
+        lineIndex: hit.lineIndex,
+        afterCharIndex: hit.afterCharIndex
+      });
+    }
   }
+  if (candidates.length > 0) return candidates;
 
-  const matched = findCountryInOcrText(text);
-  return matched ? { value: matched, source: 'country_pattern' } : null;
+  // Unlabeled country pattern fallback: locate the source line containing the matched country.
+  for (let i = 0; i < lines.length; i++) {
+    const matched = findCountryInOcrText(lines[i]);
+    if (matched) {
+      candidates.push({
+        value: matched,
+        source: 'country_pattern',
+        rawLineText: lines[i],
+        rawValueSpan: lines[i],
+        lineIndex: i,
+        afterCharIndex: 0
+      });
+    }
+  }
+  if (candidates.length > 0) return candidates;
+
+  const fullMatch = findCountryInOcrText(text);
+  if (fullMatch) {
+    return [
+      {
+        value: fullMatch,
+        source: 'country_pattern',
+        rawLineText: '',
+        rawValueSpan: fullMatch,
+        lineIndex: -1,
+        afterCharIndex: 0
+      }
+    ];
+  }
+  return [];
 }
 
-function extractDateByLabel(
+type OcrFieldCandidate = Omit<FieldCandidate<string>, 'confidence'>;
+
+function extractDateCandidatesByLabel(
   lines: readonly string[],
   labelRegex: RegExp,
   kind: 'dob' | 'expiry'
-): string | null {
-  const val = getInlineValueAfterLabel(lines, labelRegex);
-  if (val) {
-    const parsed = parseOcrDateToIso(val, kind);
-    if (parsed) return parsed;
+): OcrFieldCandidate[] {
+  const candidates: OcrFieldCandidate[] = [];
+  const hits = getCandidateValuesAfterLabel(lines, labelRegex);
+  for (const hit of hits) {
+    const parsed = parseOcrDateToIso(hit.value, kind);
+    if (parsed) {
+      candidates.push({
+        value: parsed,
+        source: 'labeled_text',
+        rawLineText: lines[hit.lineIndex],
+        rawValueSpan: hit.value,
+        lineIndex: hit.lineIndex,
+        afterCharIndex: hit.afterCharIndex
+      });
+    }
   }
-  return null;
+  return candidates;
+}
+
+function selectUnambiguousCandidate(params: {
+  candidates: Array<OcrFieldCandidate>;
+  hasWordLineData: boolean;
+  ocrLines: readonly OcrLineConfidence[];
+  legacyPageConfidence: number | null;
+  threshold: number;
+  valuesEquivalent: (a: string, b: string) => boolean;
+}):
+  | { status: 'SELECTED'; value: string; source: OcrFieldSource; confidence: number | null }
+  | { status: 'CONFLICT' }
+  | { status: 'LOW_CONFIDENCE' }
+  | { status: 'NONE' } {
+  if (params.candidates.length === 0) return { status: 'NONE' };
+
+  const scored: Array<FieldCandidate<string>> = params.candidates.map((c) => ({
+    ...c,
+    confidence: resolveConfidenceForCandidate(
+      c,
+      params.hasWordLineData,
+      params.ocrLines,
+      params.legacyPageConfidence
+    )
+  }));
+
+  // Group equivalent candidate values. If more than one distinct value is present,
+  // never silently pick the first candidate.
+  const distinctGroups: Array<FieldCandidate<string>[]> = [];
+  for (const cand of scored) {
+    const existing = distinctGroups.find((group) =>
+      params.valuesEquivalent(group[0].value, cand.value)
+    );
+    if (existing) {
+      existing.push(cand);
+    } else {
+      distinctGroups.push([cand]);
+    }
+  }
+
+  if (distinctGroups.length > 1) {
+    return { status: 'CONFLICT' };
+  }
+
+  const matches = distinctGroups[0];
+  const accepted = matches.filter((m) =>
+    params.threshold <= 0
+      ? true
+      : m.confidence !== null && m.confidence >= params.threshold
+  );
+  if (accepted.length === 0) {
+    return { status: 'LOW_CONFIDENCE' };
+  }
+
+  accepted.sort((a, b) => {
+    const confDiff = (b.confidence ?? -1) - (a.confidence ?? -1);
+    if (confDiff !== 0) return confDiff;
+    if (a.source === 'country_pattern' && b.source !== 'country_pattern') return -1;
+    if (b.source === 'country_pattern' && a.source !== 'country_pattern') return 1;
+    return 0;
+  });
+
+  const best = accepted[0];
+  return {
+    status: 'SELECTED',
+    value: best.value,
+    source: best.source,
+    confidence: best.confidence
+  };
 }
 
 export interface ParsedIdentityOcrOutput {
@@ -601,6 +1206,7 @@ export interface ParsedIdentityOcrOutput {
   isUnreadable: boolean;
   detectedMrzFormat: OcrMrzFormat | null;
   mrzStatus: 'VALID' | 'INVALID' | 'NOT_FOUND';
+  conflictingFields?: ConflictableIdentityField[];
 }
 
 function mrzFormatToFieldSource(format: OcrMrzFormat): Extract<OcrFieldSource, 'mrz_td1' | 'mrz_td2' | 'mrz_td3'> {
@@ -629,29 +1235,49 @@ function makeFieldProvenance<T>(
 }
 
 /**
- * Pure structured parser converting raw Tesseract output into minimum
- * structured identity fields with per-field provenance. Never invents
- * missing fields, confidence scores, or validation results, and never
+ * Pure structured parser converting raw Tesseract output (and optional per-line /
+ * per-word confidence metadata) into minimum structured identity fields with
+ * per-field provenance. Never invents missing fields, confidence scores, or
+ * validation results, never silently resolves conflicting candidates, and never
  * returns raw OCR text.
  */
 export function parseIdentityOcrText(params: {
   documentType: IdentityDocumentType;
+  documentCountry?: string | null;
   rawText: string;
-  confidencePercent: number; // Tesseract 0..100 scale
+  confidencePercent: number; // Tesseract 0..100 page-level scale
   minFieldConfidence?: number;
   referenceDate?: Date;
   side?: OcrImageSide;
+  ocrLines?: readonly OcrLineConfidence[];
 }): ParsedIdentityOcrOutput {
   const side: OcrImageSide =
     params.side ?? (params.documentType === 'PASSPORT' ? 'data_page' : 'front');
-  const minFieldConf = params.minFieldConfidence ?? LOCAL_OCR_MIN_FIELD_CONFIDENCE;
+  const hasExplicitMinOverride = params.minFieldConfidence !== undefined;
+  const baseMinFieldConf = params.minFieldConfidence ?? LOCAL_OCR_MIN_FIELD_CONFIDENCE;
+  const docNumThreshold = hasExplicitMinOverride
+    ? baseMinFieldConf
+    : LOCAL_OCR_MIN_DOCUMENT_NUMBER_CONFIDENCE;
+  const dateThreshold = hasExplicitMinOverride
+    ? baseMinFieldConf
+    : LOCAL_OCR_MIN_DATE_CONFIDENCE;
+  const nameThreshold = hasExplicitMinOverride
+    ? baseMinFieldConf
+    : LOCAL_OCR_MIN_NAME_CONFIDENCE;
+  const countryThreshold = hasExplicitMinOverride
+    ? baseMinFieldConf
+    : LOCAL_OCR_MIN_COUNTRY_CONFIDENCE;
+
   const rawText = typeof params.rawText === 'string' ? params.rawText : '';
   const hasFiniteConfidence = Number.isFinite(params.confidencePercent);
   const confidencePercent = hasFiniteConfidence
     ? Math.max(0, Math.min(100, params.confidencePercent))
     : 0;
   const normalizedConfidence = Number((confidencePercent / 100).toFixed(3));
-  const provenanceConfidence: number | null = hasFiniteConfidence ? normalizedConfidence : null;
+  const pageProvenanceConfidence: number | null = hasFiniteConfidence ? normalizedConfidence : null;
+
+  const hasWordLineData = Array.isArray(params.ocrLines);
+  const ocrLines: readonly OcrLineConfidence[] = hasWordLineData ? params.ocrLines! : [];
 
   const lines = rawText
     .split(/\r?\n/)
@@ -662,7 +1288,8 @@ export function parseIdentityOcrText(params: {
   const makeEmptyResult = (
     unreadable: boolean,
     detectedMrzFormat: OcrMrzFormat | null,
-    mrzStatus: 'VALID' | 'INVALID' | 'NOT_FOUND'
+    mrzStatus: 'VALID' | 'INVALID' | 'NOT_FOUND',
+    conflictingFields: ConflictableIdentityField[] = []
   ): ParsedIdentityOcrOutput => {
     const emptyFields: LocalOcrExtractedFields = {
       legalFullName: null,
@@ -685,9 +1312,10 @@ export function parseIdentityOcrText(params: {
           documentNumber: null,
           expiryDate: null,
           documentCountry: null,
-          confidence: provenanceConfidence
+          confidence: pageProvenanceConfidence
         },
         provenance: emptyProvenance,
+        ...(conflictingFields.length > 0 ? { conflictingFields } : {}),
         detectedMrzFormat: params.documentType === 'PASSPORT' ? detectedMrzFormat : undefined,
         mrzStatus: params.documentType === 'PASSPORT' ? mrzStatus : undefined,
         isUnreadable: unreadable
@@ -695,7 +1323,8 @@ export function parseIdentityOcrText(params: {
       extractedFieldCount: 0,
       isUnreadable: unreadable,
       detectedMrzFormat,
-      mrzStatus
+      mrzStatus,
+      ...(conflictingFields.length > 0 ? { conflictingFields } : {})
     };
   };
 
@@ -703,34 +1332,199 @@ export function parseIdentityOcrText(params: {
     return makeEmptyResult(true, null, 'NOT_FOUND');
   }
 
-  let legalFullName = extractName(params.documentType, lines);
-  let legalFullNameSource: OcrFieldSource | null = legalFullName ? 'labeled_text' : null;
+  const activeProfile = resolveDocumentProfile({
+    documentType: params.documentType,
+    documentCountry: params.documentCountry,
+    rawText
+  });
+  const ocrProfileId = activeProfile?.id ?? GENERIC_DOCUMENT_PROFILE_ID;
+  const profileExtracted = activeProfile
+    ? activeProfile.extractFields({
+        rawText,
+        lines,
+        helpers: {
+          parseDateToIso: parseOcrDateToIso,
+          cleanName: cleanExtractedName
+        }
+      })
+    : null;
+
+  const conflictingFields: ConflictableIdentityField[] = [];
+  const addConflict = (field: ConflictableIdentityField) => {
+    if (!conflictingFields.includes(field)) conflictingFields.push(field);
+  };
+
+  const nameDecision = selectUnambiguousCandidate({
+    candidates: profileExtracted
+      ? profileExtracted.fullNames
+      : extractNameCandidates(params.documentType, lines),
+    hasWordLineData,
+    ocrLines,
+    legacyPageConfidence: pageProvenanceConfidence,
+    threshold: nameThreshold,
+    valuesEquivalent: (a, b) => compareIdentityNames(a, b).matched
+  });
+  let legalFullName: string | null =
+    nameDecision.status === 'SELECTED' ? nameDecision.value : null;
+  let legalFullNameSource: OcrFieldSource | null =
+    nameDecision.status === 'SELECTED' ? nameDecision.source : null;
+  let legalFullNameConfidence: number | null =
+    nameDecision.status === 'SELECTED' ? nameDecision.confidence : null;
+  if (nameDecision.status === 'CONFLICT') addConflict('legalFullName');
+
+  const docNumDecision = selectUnambiguousCandidate({
+    candidates: profileExtracted
+      ? profileExtracted.documentNumbers
+      : extractDocumentNumberCandidates(params.documentType, lines),
+    hasWordLineData,
+    ocrLines,
+    legacyPageConfidence: pageProvenanceConfidence,
+    threshold: docNumThreshold,
+    valuesEquivalent: (a, b) =>
+      normalizeDocNumberForConflictCheck(a) === normalizeDocNumberForConflictCheck(b)
+  });
+  let documentNumber: string | null =
+    docNumDecision.status === 'SELECTED' ? docNumDecision.value : null;
+  let documentNumberSource: OcrFieldSource | null =
+    docNumDecision.status === 'SELECTED' ? docNumDecision.source : null;
+  let documentNumberConfidence: number | null =
+    docNumDecision.status === 'SELECTED' ? docNumDecision.confidence : null;
+  let documentNumberCheckDigit: boolean | undefined;
+  if (docNumDecision.status === 'CONFLICT') addConflict('documentNumber');
+
+  const dobDecision = selectUnambiguousCandidate({
+    candidates: profileExtracted
+      ? profileExtracted.datesOfBirth
+      : extractDateCandidatesByLabel(
+          lines,
+          /\b(?:date\s*of\s*birth|d\.?o\.?b\.?|birth\s*date|born)\b/i,
+          'dob'
+        ),
+    hasWordLineData,
+    ocrLines,
+    legacyPageConfidence: pageProvenanceConfidence,
+    threshold: dateThreshold,
+    valuesEquivalent: (a, b) => a === b
+  });
+  let dateOfBirth: string | null =
+    dobDecision.status === 'SELECTED' ? dobDecision.value : null;
+  let dateOfBirthSource: OcrFieldSource | null =
+    dobDecision.status === 'SELECTED' ? dobDecision.source : null;
+  let dateOfBirthConfidence: number | null =
+    dobDecision.status === 'SELECTED' ? dobDecision.confidence : null;
+  let dateOfBirthCheckDigit: boolean | undefined;
+  if (dobDecision.status === 'CONFLICT') addConflict('dateOfBirth');
+
+  const issueDecision = profileExtracted
+    ? selectUnambiguousCandidate({
+        candidates: profileExtracted.issueDates,
+        hasWordLineData,
+        ocrLines,
+        legacyPageConfidence: pageProvenanceConfidence,
+        threshold: dateThreshold,
+        valuesEquivalent: (a, b) => a === b
+      })
+    : { status: 'NONE' as const };
+  let issueDate: string | null =
+    issueDecision.status === 'SELECTED' ? issueDecision.value : null;
+  let issueDateSource: OcrFieldSource | null =
+    issueDecision.status === 'SELECTED' ? issueDecision.source : null;
+  let issueDateConfidence: number | null =
+    issueDecision.status === 'SELECTED' ? issueDecision.confidence : null;
+
+  const expiryCandidates = profileExtracted
+    ? profileExtracted.expiryDates
+    : extractDateCandidatesByLabel(
+        lines,
+        /\b(?:date\s*of\s*expiry|expiry\s*date|expiration\s*date|expires\s*on|valid\s*(?:thru|through|until|upto|up\s*to)|exp\.?\s*date|exp\.?)\b/i,
+        'expiry'
+      );
+  const expiryDecision = selectUnambiguousCandidate({
+    candidates: expiryCandidates,
+    hasWordLineData,
+    ocrLines,
+    legacyPageConfidence: pageProvenanceConfidence,
+    threshold: dateThreshold,
+    valuesEquivalent: (a, b) => a === b
+  });
+  let expiryDate: string | null =
+    expiryDecision.status === 'SELECTED' ? expiryDecision.value : null;
+  let expiryDateSource: OcrFieldSource | null =
+    expiryDecision.status === 'SELECTED' ? expiryDecision.source : null;
+  let expiryDateConfidence: number | null =
+    expiryDecision.status === 'SELECTED' ? expiryDecision.confidence : null;
+  let expiryDateCheckDigit: boolean | undefined;
+  if (expiryDecision.status === 'CONFLICT') addConflict('expiryDate');
+
+  let permanentDocument: boolean | undefined;
+  if (
+    activeProfile &&
+    activeProfile.config.expiryPolicy === 'OPTIONAL_WHEN_PERMANENT' &&
+    profileExtracted &&
+    profileExtracted.lifetimeMarkers.length > 0
+  ) {
+    if (expiryCandidates.length > 0) {
+      // Explicit lifetime marker conflicts with a printed expiry date — never guess.
+      expiryDate = null;
+      expiryDateSource = null;
+      expiryDateConfidence = null;
+      permanentDocument = undefined;
+      addConflict('expiryDate');
+    } else {
+      const lifetimeDecision = selectUnambiguousCandidate({
+        candidates: profileExtracted.lifetimeMarkers,
+        hasWordLineData,
+        ocrLines,
+        legacyPageConfidence: pageProvenanceConfidence,
+        threshold: dateThreshold,
+        valuesEquivalent: (a, b) => a === b
+      });
+      if (lifetimeDecision.status === 'SELECTED') {
+        permanentDocument = true;
+      }
+    }
+  }
+
+  // Cross-date sanity checks (never silently accept contradictory date orders).
+  if (dateOfBirth && issueDate && issueDate < dateOfBirth) {
+    issueDate = null;
+    issueDateSource = null;
+    issueDateConfidence = null;
+  }
+  if (
+    expiryDate &&
+    ((dateOfBirth && expiryDate <= dateOfBirth) || (issueDate && expiryDate < issueDate))
+  ) {
+    expiryDate = null;
+    expiryDateSource = null;
+    expiryDateConfidence = null;
+    addConflict('expiryDate');
+  }
+
+  const countryDecision = selectUnambiguousCandidate({
+    candidates: profileExtracted
+      ? profileExtracted.countries
+      : extractCountryCandidates(rawText, lines),
+    hasWordLineData,
+    ocrLines,
+    legacyPageConfidence: pageProvenanceConfidence,
+    threshold: countryThreshold,
+    valuesEquivalent: (a, b) => a === b
+  });
+  let documentCountry: string | null =
+    countryDecision.status === 'SELECTED' ? countryDecision.value : null;
+  let documentCountrySource: OcrFieldSource | null =
+    countryDecision.status === 'SELECTED' ? countryDecision.source : null;
+  let documentCountryConfidence: number | null =
+    countryDecision.status === 'SELECTED' ? countryDecision.confidence : null;
+  if (countryDecision.status === 'CONFLICT') addConflict('documentCountry');
+
   let surname: string | null = null;
   let givenNames: string | null = null;
-  const docNumExtracted = extractDocumentNumberWithSource(params.documentType, rawText, lines);
-  let documentNumber = docNumExtracted?.value ?? null;
-  let documentNumberSource: OcrFieldSource | null = docNumExtracted?.source ?? null;
-  let documentNumberCheckDigit: boolean | undefined;
-  let dateOfBirth = extractDateByLabel(
-    lines,
-    /\b(?:date\s*of\s*birth|d\.?o\.?b\.?|birth\s*date|born)\b/i,
-    'dob'
-  );
-  let dateOfBirthSource: OcrFieldSource | null = dateOfBirth ? 'labeled_text' : null;
-  let dateOfBirthCheckDigit: boolean | undefined;
-  let expiryDate = extractDateByLabel(
-    lines,
-    /\b(?:date\s*of\s*expiry|expiry\s*date|expiration\s*date|expires\s*on|valid\s*(?:thru|through|until|upto|up\s*to)|exp\.?\s*date|exp\.?)\b/i,
-    'expiry'
-  );
-  let expiryDateSource: OcrFieldSource | null = expiryDate ? 'labeled_text' : null;
-  let expiryDateCheckDigit: boolean | undefined;
-  const countryExtracted = extractCountryWithSource(rawText, lines);
-  let documentCountry = countryExtracted?.value ?? null;
-  let documentCountrySource: OcrFieldSource | null = countryExtracted?.source ?? null;
   let nationality: string | null = null;
   let sex: 'M' | 'F' | 'X' | null = null;
   let mrzSource: Extract<OcrFieldSource, 'mrz_td1' | 'mrz_td2' | 'mrz_td3'> | null = null;
+  let mrzConfidence: number | null = pageProvenanceConfidence;
   let detectedMrzFormat: OcrMrzFormat | null = null;
   let mrzStatus: 'VALID' | 'INVALID' | 'NOT_FOUND' = 'NOT_FOUND';
 
@@ -740,34 +1534,67 @@ export function parseIdentityOcrText(params: {
     if (mrz.status === 'VALID') {
       detectedMrzFormat = mrz.format;
       mrzSource = mrzFormatToFieldSource(mrz.format);
+      if (hasWordLineData) {
+        // Compute measured MRZ confidence strictly from actual MRZ-shaped lines in ocrLines.
+        const mrzDocCompact = mrz.data.documentNumber
+          ? mrz.data.documentNumber.toUpperCase().replace(/[^A-Z0-9]/g, '')
+          : '';
+        const mrzLineConfs = lines
+          .map((lineText, idx) => ({ lineText, idx }))
+          .filter(({ lineText }) => {
+            const compact = lineText.replace(/\s+/g, '').toUpperCase();
+            if (compact.length < 30 || compact.length > 46) return false;
+            if (!/^[A-Z0-9<]+$/.test(compact)) return false;
+            return compact.includes('<<') || (mrzDocCompact.length >= 4 && compact.includes(mrzDocCompact));
+          })
+          .map(({ lineText, idx }) =>
+            resolveConfidenceForSpan({
+              ocrLines,
+              rawLineText: lineText,
+              rawValueSpan: lineText,
+              lineIndex: idx
+            })
+          )
+          .filter((c): c is number => c !== null);
+        mrzConfidence = mrzLineConfs.length > 0 ? Math.min(...mrzLineConfs) : null;
+      }
       // Prefer fully validated MRZ fields (all check digits + composite passed).
       // Only mark checkDigitValidated=true on fields directly covered by ICAO check digits.
       if (mrz.data.documentNumber !== null) {
         documentNumber = mrz.data.documentNumber;
         documentNumberSource = mrzSource;
+        documentNumberConfidence = mrzConfidence;
         documentNumberCheckDigit = true;
       }
       if (mrz.data.dateOfBirth !== null) {
         dateOfBirth = mrz.data.dateOfBirth;
         dateOfBirthSource = mrzSource;
+        dateOfBirthConfidence = mrzConfidence;
         dateOfBirthCheckDigit = true;
       }
       if (mrz.data.expiryDate !== null) {
         expiryDate = mrz.data.expiryDate;
         expiryDateSource = mrzSource;
+        expiryDateConfidence = mrzConfidence;
         expiryDateCheckDigit = true;
       }
       if (mrz.data.issuingCountry !== null) {
         documentCountry = mrz.data.issuingCountry;
         documentCountrySource = mrzSource;
+        documentCountryConfidence = mrzConfidence;
       }
       nationality = mrz.data.nationality;
       sex = mrz.data.sex;
       surname = mrz.data.surname;
       givenNames = mrz.data.givenNames;
-      if (legalFullName === null && mrz.data.fullName !== null) {
+      if (
+        legalFullName === null &&
+        !conflictingFields.includes('legalFullName') &&
+        mrz.data.fullName !== null
+      ) {
         legalFullName = mrz.data.fullName;
         legalFullNameSource = mrzSource;
+        legalFullNameConfidence = mrzConfidence;
       }
     } else if (mrz.status === 'INVALID') {
       detectedMrzFormat = mrz.format;
@@ -775,31 +1602,24 @@ export function parseIdentityOcrText(params: {
     }
   }
 
-  const rawFieldCount = [
-    legalFullName,
-    dateOfBirth,
-    documentNumber,
-    expiryDate,
-    documentCountry
-  ].filter((v) => v !== null && v !== undefined).length;
+  const acceptedFieldCount =
+    [
+      legalFullName,
+      dateOfBirth,
+      documentNumber,
+      expiryDate,
+      documentCountry
+    ].filter((v) => v !== null && v !== undefined).length +
+    (permanentDocument === true ? 1 : 0);
 
-  // If confidence is critically low and no structured fields survived validation,
-  // classify the document honestly as unreadable so Worker can re-upload a clearer image.
-  if (rawFieldCount === 0 && confidencePercent < LOCAL_OCR_MIN_READABLE_CONFIDENCE) {
-    return makeEmptyResult(true, detectedMrzFormat, mrzStatus);
-  }
-
-  // Only a fully validated MRZ (all check digits + composite passed) may bypass the
-  // page-level Tesseract confidence threshold. Invalid MRZ never bypasses gating.
-  const confidenceAccepted =
-    normalizedConfidence >= minFieldConf || mrzStatus === 'VALID';
-
-  if (!confidenceAccepted) {
-    return makeEmptyResult(
-      confidencePercent < LOCAL_OCR_MIN_READABLE_CONFIDENCE,
-      detectedMrzFormat,
-      mrzStatus
-    );
+  // If no field passed field-level confidence gating (or valid MRZ), determine honestly
+  // whether the page is unreadable (<25% overall confidence and no conflicts) or simply
+  // inconclusive (readable text, but insufficient/conflicting/low-confidence fields).
+  if (acceptedFieldCount === 0) {
+    const isUnreadable =
+      conflictingFields.length === 0 &&
+      confidencePercent < LOCAL_OCR_MIN_READABLE_CONFIDENCE;
+    return makeEmptyResult(isUnreadable, detectedMrzFormat, mrzStatus, conflictingFields);
   }
 
   const provenance: NonNullable<NormalizedIdentityOcrResult['provenance']> = {};
@@ -807,7 +1627,7 @@ export function parseIdentityOcrText(params: {
     provenance.legalFullName = makeFieldProvenance(
       legalFullName,
       legalFullNameSource,
-      provenanceConfidence,
+      legalFullNameConfidence,
       side
     );
   }
@@ -815,7 +1635,7 @@ export function parseIdentityOcrText(params: {
     provenance.documentNumber = makeFieldProvenance(
       documentNumber,
       documentNumberSource,
-      provenanceConfidence,
+      documentNumberConfidence,
       side,
       documentNumberCheckDigit
     );
@@ -824,16 +1644,24 @@ export function parseIdentityOcrText(params: {
     provenance.dateOfBirth = makeFieldProvenance(
       dateOfBirth,
       dateOfBirthSource,
-      provenanceConfidence,
+      dateOfBirthConfidence,
       side,
       dateOfBirthCheckDigit
+    );
+  }
+  if (issueDate !== null && issueDateSource !== null) {
+    provenance.issueDate = makeFieldProvenance(
+      issueDate,
+      issueDateSource,
+      issueDateConfidence,
+      side
     );
   }
   if (expiryDate !== null && expiryDateSource !== null) {
     provenance.expiryDate = makeFieldProvenance(
       expiryDate,
       expiryDateSource,
-      provenanceConfidence,
+      expiryDateConfidence,
       side,
       expiryDateCheckDigit
     );
@@ -842,29 +1670,32 @@ export function parseIdentityOcrText(params: {
     provenance.documentCountry = makeFieldProvenance(
       documentCountry,
       documentCountrySource,
-      provenanceConfidence,
+      documentCountryConfidence,
       side
     );
   }
   if (surname !== null && mrzSource !== null) {
-    provenance.surname = makeFieldProvenance(surname, mrzSource, provenanceConfidence, side);
+    provenance.surname = makeFieldProvenance(surname, mrzSource, mrzConfidence, side);
   }
   if (givenNames !== null && mrzSource !== null) {
-    provenance.givenNames = makeFieldProvenance(givenNames, mrzSource, provenanceConfidence, side);
+    provenance.givenNames = makeFieldProvenance(givenNames, mrzSource, mrzConfidence, side);
   }
   if (nationality !== null && mrzSource !== null) {
-    provenance.nationality = makeFieldProvenance(nationality, mrzSource, provenanceConfidence, side);
+    provenance.nationality = makeFieldProvenance(nationality, mrzSource, mrzConfidence, side);
   }
   if (sex !== null && mrzSource !== null) {
-    provenance.sex = makeFieldProvenance(sex, mrzSource, provenanceConfidence, side);
+    provenance.sex = makeFieldProvenance(sex, mrzSource, mrzConfidence, side);
   }
 
   const fields: LocalOcrExtractedFields = {
     legalFullName,
     dateOfBirth,
+    ...(issueDate !== null ? { issueDate } : {}),
     documentNumber,
     expiryDate,
     documentCountry,
+    ...(permanentDocument === true ? { permanentDocument: true } : {}),
+    ocrProfileId,
     confidence: normalizedConfidence
   };
 
@@ -881,10 +1712,11 @@ export function parseIdentityOcrText(params: {
     fields: {
       legalFullName,
       dateOfBirth,
+      ...(issueDate !== null ? { issueDate } : {}),
       documentNumber,
       expiryDate,
       documentCountry,
-      confidence: provenanceConfidence,
+      confidence: pageProvenanceConfidence,
       ...(params.documentType === 'PASSPORT'
         ? {
             ...(surname !== null ? { surname } : {}),
@@ -895,6 +1727,9 @@ export function parseIdentityOcrText(params: {
         : {})
     },
     provenance,
+    ...(conflictingFields.length > 0 ? { conflictingFields } : {}),
+    ...(permanentDocument === true ? { permanentDocument: true } : {}),
+    ocrProfileId,
     ...(params.documentType === 'PASSPORT'
       ? { detectedMrzFormat, mrzStatus }
       : {}),
@@ -905,10 +1740,11 @@ export function parseIdentityOcrText(params: {
     fields,
     provenance,
     normalizedResult,
-    extractedFieldCount: rawFieldCount,
+    extractedFieldCount: acceptedFieldCount,
     isUnreadable: false,
     detectedMrzFormat,
-    mrzStatus
+    mrzStatus,
+    ...(conflictingFields.length > 0 ? { conflictingFields } : {})
   };
 }
 
@@ -916,7 +1752,99 @@ export function parseIdentityOcrText(params: {
 // In-Memory Image Preprocessing & Bounded Concurrency Tesseract.js Adapter
 // =============================================================================
 
-async function preprocessImageForOcr(buffer: Buffer): Promise<Buffer> {
+export interface OcrTargetDimensions {
+  sourceWidth: number;
+  sourceHeight: number;
+  targetWidth: number;
+  targetHeight: number;
+  resized: boolean;
+  exifRotated: boolean;
+}
+
+export interface PreprocessedOcrImage {
+  /** Enhanced grayscale PNG (adaptive local contrast when low-contrast, mild sharpen, no hard thresholding). */
+  buffer: Buffer;
+  /** Clean fallback grayscale PNG (simple normalize without sharpening, CLAHE, or denoising). */
+  fallbackBuffer: Buffer;
+  /** Post-EXIF-rotation dimensions before resizing. */
+  sourceWidth: number;
+  sourceHeight: number;
+  /** Final dimensions passed to Tesseract. */
+  width: number;
+  height: number;
+  /** True when an EXIF orientation tag (> 1) was present and applied. */
+  exifRotated: boolean;
+  /** True when adaptive local contrast (CLAHE) was applied due to low contrast or narrow range. */
+  appliedAdaptiveContrast: boolean;
+  /** True when mild noise smoothing was applied prior to gentle sharpening. */
+  appliedNoiseReduction: boolean;
+}
+
+/**
+ * Pure helper computing post-EXIF-rotation resize dimensions while preserving
+ * small-text readability and keeping WASM memory bounded.
+ * - Swaps width/height for EXIF orientations 5..8 before measuring.
+ * - Gently upscales small images (long edge < 1200 px) up to 2x / 1600 px max.
+ * - Leaves mid-sized images untouched (no unnecessary scaling).
+ * - Downscales very large images strictly to fit within 3200 px and 8 MP.
+ */
+export function computeOcrTargetDimensions(
+  rawWidth: number,
+  rawHeight: number,
+  exifOrientation: number = 1
+): OcrTargetDimensions {
+  const swapsAxes = exifOrientation >= 5 && exifOrientation <= 8;
+  const sourceWidth = swapsAxes ? rawHeight : rawWidth;
+  const sourceHeight = swapsAxes ? rawWidth : rawHeight;
+  const exifRotated = exifOrientation > 1;
+
+  const longEdge = Math.max(sourceWidth, sourceHeight);
+  const totalPixels = sourceWidth * sourceHeight;
+
+  let scale = 1;
+  if (longEdge < LOCAL_OCR_MIN_UPSCALE_LONG_EDGE) {
+    scale = Math.min(2, LOCAL_OCR_UPSCALE_TARGET_LONG_EDGE / longEdge);
+  } else if (
+    longEdge > LOCAL_OCR_MAX_DIMENSION ||
+    totalPixels > LOCAL_OCR_MAX_PREPROCESSED_PIXELS
+  ) {
+    const dimScale = LOCAL_OCR_MAX_DIMENSION / longEdge;
+    const pixelScale = Math.sqrt(LOCAL_OCR_MAX_PREPROCESSED_PIXELS / totalPixels);
+    scale = Math.min(dimScale, pixelScale);
+  }
+
+  if (scale === 1) {
+    return {
+      sourceWidth,
+      sourceHeight,
+      targetWidth: sourceWidth,
+      targetHeight: sourceHeight,
+      resized: false,
+      exifRotated
+    };
+  }
+
+  const targetWidth = Math.max(1, Math.round(sourceWidth * scale));
+  const targetHeight = Math.max(1, Math.round(sourceHeight * scale));
+  return {
+    sourceWidth,
+    sourceHeight,
+    targetWidth,
+    targetHeight,
+    resized: targetWidth !== sourceWidth || targetHeight !== sourceHeight,
+    exifRotated
+  };
+}
+
+/**
+ * In-memory global image preprocessor producing both an enhanced OCR buffer
+ * and a clean normalized fallback buffer without aggressive thresholding.
+ * Applies EXIF auto-rotation before dimension calculation so portrait phone
+ * captures are sized accurately.
+ */
+export async function preprocessImageForOcrVariants(
+  buffer: Buffer
+): Promise<PreprocessedOcrImage> {
   if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
     throw new Error('Empty image buffer.');
   }
@@ -924,34 +1852,166 @@ async function preprocessImageForOcr(buffer: Buffer): Promise<Buffer> {
     throw new Error('Image exceeds maximum OCR size limit.');
   }
 
-  const pipeline = sharp(buffer, {
+  const baseMeta = await sharp(buffer, {
     failOn: 'error',
     limitInputPixels: IDENTITY_MAX_IMAGE_PIXELS,
     animated: false
-  }).rotate();
+  }).metadata();
 
-  const meta = await pipeline.metadata();
-  const width = meta.width ?? 0;
-  const height = meta.height ?? 0;
-  if (width <= 0 || height <= 0) {
+  const rawWidth = baseMeta.width ?? 0;
+  const rawHeight = baseMeta.height ?? 0;
+  if (rawWidth <= 0 || rawHeight <= 0) {
     throw new Error('Invalid image dimensions.');
   }
 
-  let work = sharp(buffer, {
+  const dims = computeOcrTargetDimensions(rawWidth, rawHeight, baseMeta.orientation ?? 1);
+
+  let basePipeline = sharp(buffer, {
     failOn: 'error',
     limitInputPixels: IDENTITY_MAX_IMAGE_PIXELS,
     animated: false
   }).rotate();
 
-  // Gently resize tiny or very large images strictly in memory for consistent OCR quality.
-  if (width < 1000) {
-    const targetWidth = Math.min(1600, Math.round(width * 2));
-    work = work.resize({ width: targetWidth, withoutEnlargement: false });
-  } else if (width > 2000) {
-    work = work.resize({ width: 2000, withoutEnlargement: true });
+  if (dims.resized) {
+    basePipeline = basePipeline.resize({
+      width: dims.targetWidth,
+      height: dims.targetHeight,
+      fit: 'inside',
+      withoutEnlargement: dims.targetWidth <= dims.sourceWidth && dims.targetHeight <= dims.sourceHeight
+    });
   }
 
-  return work.grayscale().normalise().sharpen().png().toBuffer();
+  // Single decode + rotate + resize + grayscale into an 8-bit raw luminance buffer.
+  const baseRaw = await basePipeline.grayscale().raw().toBuffer({ resolveWithObject: true });
+  const finalWidth = baseRaw.info.width;
+  const finalHeight = baseRaw.info.height;
+  const channels = baseRaw.info.channels;
+
+  const fromRaw = () =>
+    sharp(baseRaw.data, {
+      raw: { width: finalWidth, height: finalHeight, channels }
+    });
+
+  const stats = await fromRaw().stats();
+  const lumChannel = stats.channels[0];
+  const stdev = lumChannel?.stdev ?? 0;
+
+  // Compute tail-clipped luminance range (0.2% .. 99.8%) via a single O(N) 256-bin pass.
+  // Unlike global stdev (which stays low on crisp documents dominated by white background)
+  // or raw min/max (which a single hot/dead pixel can stretch to 255), p99.8 - p0.2 reliably
+  // separates crisp white-background text from genuinely washed-out or dimly lit captures.
+  const histogram = new Uint32Array(256);
+  const totalSamples = baseRaw.data.length;
+  for (let i = 0; i < totalSamples; i += channels) {
+    histogram[baseRaw.data[i]]++;
+  }
+  const pixelCount = Math.max(1, Math.ceil(totalSamples / channels));
+  const lowThreshold = Math.floor(pixelCount * 0.002);
+  const highThreshold = Math.floor(pixelCount * 0.998);
+  let cumulative = 0;
+  let pLow = 0;
+  let pHigh = 255;
+  let foundLow = false;
+  for (let v = 0; v < 256; v++) {
+    cumulative += histogram[v];
+    if (!foundLow && cumulative > lowThreshold) {
+      pLow = v;
+      foundLow = true;
+    }
+    if (cumulative > highThreshold) {
+      pHigh = v;
+      break;
+    }
+  }
+  const effectiveRange = pHigh - pLow;
+
+  const appliedAdaptiveContrast =
+    effectiveRange < LOCAL_OCR_LOW_RANGE_THRESHOLD ||
+    (effectiveRange < 200 && stdev < LOCAL_OCR_LOW_CONTRAST_STDDEV);
+  const appliedNoiseReduction = appliedAdaptiveContrast && stdev < 32;
+
+  let enhanced = fromRaw();
+  if (appliedAdaptiveContrast) {
+    const tileW = Math.max(1, Math.min(64, Math.min(finalWidth, Math.round(finalWidth / 8))));
+    const tileH = Math.max(1, Math.min(64, Math.min(finalHeight, Math.round(finalHeight / 8))));
+    if (appliedNoiseReduction) {
+      // Very light Gaussian smoothing reduces speckle on flat/dim captures without erasing thin strokes.
+      enhanced = enhanced.blur(0.4);
+    }
+    enhanced = enhanced
+      .clahe({ width: tileW, height: tileH, maxSlope: 3 })
+      .normalise({ lower: 1, upper: 99 })
+      .sharpen({ sigma: 0.8, m1: 0.6, m2: 1.2 });
+  } else {
+    enhanced = enhanced
+      .normalise({ lower: 1, upper: 99 })
+      .sharpen({ sigma: 0.7, m1: 0.5, m2: 1.0 });
+  }
+
+  const [enhancedBuffer, fallbackBuffer] = await Promise.all([
+    enhanced.png().toBuffer(),
+    fromRaw().normalise().png().toBuffer()
+  ]);
+
+  return {
+    buffer: enhancedBuffer,
+    fallbackBuffer,
+    sourceWidth: dims.sourceWidth,
+    sourceHeight: dims.sourceHeight,
+    width: finalWidth,
+    height: finalHeight,
+    exifRotated: dims.exifRotated,
+    appliedAdaptiveContrast,
+    appliedNoiseReduction
+  };
+}
+
+function hasAllCoreFields(fields: LocalOcrExtractedFields): boolean {
+  return Boolean(
+    fields.legalFullName &&
+      fields.dateOfBirth &&
+      fields.documentNumber
+  );
+}
+
+function scoreParsedOcrCandidate(parsed: ParsedIdentityOcrOutput, confidencePercent: number): number {
+  let score = 0;
+  if (parsed.mrzStatus === 'VALID') score += 1000;
+  if (!parsed.isUnreadable && parsed.extractedFieldCount > 0) score += 50;
+  if (parsed.fields.legalFullName) score += 25;
+  if (parsed.fields.dateOfBirth) score += 25;
+  if (parsed.fields.documentNumber) score += 25;
+  if (parsed.fields.expiryDate || parsed.fields.permanentDocument === true) score += 10;
+  if (parsed.fields.documentCountry) score += 10;
+  if (parsed.conflictingFields && parsed.conflictingFields.length > 0) {
+    score -= parsed.conflictingFields.length * 15;
+  }
+  const safeConf = Number.isFinite(confidencePercent)
+    ? Math.max(0, Math.min(100, confidencePercent))
+    : 0;
+  score += (safeConf / 100) * 20;
+  return score;
+}
+
+function shouldAdoptFallbackCandidate(
+  current: { parsed: ParsedIdentityOcrOutput; score: number },
+  candidate: { parsed: ParsedIdentityOcrOutput; score: number }
+): boolean {
+  const hasStructuredResult =
+    candidate.parsed.mrzStatus === 'VALID' || candidate.parsed.extractedFieldCount > 0;
+  if (!hasStructuredResult) {
+    return false;
+  }
+  return candidate.score > current.score;
+}
+
+function isSufficientOcrResult(parsed: ParsedIdentityOcrOutput, side: OcrImageSide): boolean {
+  if (parsed.isUnreadable) return false;
+  if (parsed.mrzStatus === 'VALID') return true;
+  if (side === 'back') {
+    return parsed.fields.documentNumber !== null || parsed.extractedFieldCount >= 2;
+  }
+  return hasAllCoreFields(parsed.fields);
 }
 
 function mergeOcrProvenance(
@@ -973,6 +2033,7 @@ function mergeOcrProvenance(
   };
   assign('legalFullName', Boolean(primary.legalFullName));
   assign('dateOfBirth', Boolean(primary.dateOfBirth));
+  assign('issueDate', Boolean(primary.issueDate));
   assign('documentNumber', Boolean(primary.documentNumber));
   assign('expiryDate', Boolean(primary.expiryDate));
   assign('documentCountry', Boolean(primary.documentCountry));
@@ -988,11 +2049,30 @@ function mergeOcrFields(
   secondary: LocalOcrExtractedFields | null
 ): LocalOcrExtractedFields {
   if (!secondary) return primary;
+  const expiryPermanentConflict =
+    (Boolean(primary.expiryDate) && secondary.permanentDocument === true) ||
+    (Boolean(secondary.expiryDate) && primary.permanentDocument === true);
+  const mergedExpiryDate = expiryPermanentConflict
+    ? null
+    : primary.expiryDate ?? secondary.expiryDate ?? null;
+  const mergedPermanentDocument =
+    !expiryPermanentConflict &&
+    !mergedExpiryDate &&
+    (primary.permanentDocument === true || secondary.permanentDocument === true);
+  const mergedIssueDate = primary.issueDate ?? secondary.issueDate ?? null;
+  const mergedProfileId =
+    primary.ocrProfileId && primary.ocrProfileId !== GENERIC_DOCUMENT_PROFILE_ID
+      ? primary.ocrProfileId
+      : secondary.ocrProfileId ?? primary.ocrProfileId;
+
   const merged: LocalOcrExtractedFields = {
     legalFullName: primary.legalFullName ?? secondary.legalFullName ?? null,
     dateOfBirth: primary.dateOfBirth ?? secondary.dateOfBirth ?? null,
+    ...(mergedIssueDate !== null ? { issueDate: mergedIssueDate } : {}),
     documentNumber: primary.documentNumber ?? secondary.documentNumber ?? null,
-    expiryDate: primary.expiryDate ?? secondary.expiryDate ?? null,
+    expiryDate: mergedExpiryDate,
+    ...(mergedPermanentDocument ? { permanentDocument: true } : {}),
+    ...(mergedProfileId ? { ocrProfileId: mergedProfileId } : {}),
     documentCountry: primary.documentCountry ?? secondary.documentCountry ?? null,
     confidence:
       primary.confidence !== null && primary.confidence !== undefined
@@ -1021,6 +2101,310 @@ function mergeOcrFields(
         : secondary.mrzStatus ?? primary.mrzStatus;
   }
   return merged;
+}
+
+function normalizeDocNumberForBilingualCompare(
+  documentType: IdentityDocumentType,
+  documentCountry: string | null | undefined,
+  value: string
+): string {
+  const canonicalCountry = normalizeCountryCodeOrNull(documentCountry);
+  if (documentType === 'NATIONAL_ID' && canonicalCountry === 'PK') {
+    const normalizedCnic = normalizePakistanCnicNumber(value);
+    if (normalizedCnic) return normalizedCnic;
+  }
+  return normalizeMixedScriptNumericText(value).toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+/**
+ * Pure reconciler combining independent primary (e.g. English) and secondary (e.g. Urdu)
+ * OCR parses of the SAME document image side.
+ *
+ * Security & conflict guarantees:
+ * - Never invents confidence scores or missing values.
+ * - Preserves field-level provenance from the winning reading.
+ * - Any conflict between English and Urdu readings on documentNumber, dateOfBirth,
+ *   expiryDate (including expiry vs lifetime), documentCountry, or same-script legalFullName
+ *   clears the field and records it in `conflictingFields` so it never silently passes.
+ * - Different-script holder names (e.g. English + Urdu on a bilingual Smart CNIC) keep the
+ *   primary Latin name without inventing a transliteration match or false conflict.
+ */
+export function mergeBilingualSideResults(
+  primary: ParsedIdentityOcrOutput,
+  secondary: ParsedIdentityOcrOutput,
+  options: {
+    documentType: IdentityDocumentType;
+    documentCountry?: string | null;
+    side?: OcrImageSide;
+  }
+): ParsedIdentityOcrOutput {
+  if (primary.isUnreadable && !secondary.isUnreadable && secondary.extractedFieldCount > 0) {
+    return secondary;
+  }
+  if (secondary.isUnreadable && secondary.extractedFieldCount === 0 && !secondary.conflictingFields?.length) {
+    return primary;
+  }
+
+  const side: OcrImageSide =
+    options.side ??
+    primary.provenance.documentNumber?.side ??
+    primary.provenance.legalFullName?.side ??
+    primary.provenance.dateOfBirth?.side ??
+    primary.provenance.issueDate?.side ??
+    primary.provenance.expiryDate?.side ??
+    primary.provenance.documentCountry?.side ??
+    secondary.provenance.documentNumber?.side ??
+    secondary.provenance.legalFullName?.side ??
+    secondary.provenance.dateOfBirth?.side ??
+    secondary.provenance.issueDate?.side ??
+    secondary.provenance.expiryDate?.side ??
+    secondary.provenance.documentCountry?.side ??
+    (options.documentType === 'PASSPORT' ? 'data_page' : 'front');
+
+  const conflictingFields: ConflictableIdentityField[] = [];
+  const addConflict = (field: ConflictableIdentityField) => {
+    if (!conflictingFields.includes(field)) conflictingFields.push(field);
+  };
+  for (const f of primary.conflictingFields ?? []) addConflict(f);
+  for (const f of secondary.conflictingFields ?? []) addConflict(f);
+
+  const pickHigherConf = <T>(
+    pVal: T,
+    pProv: ExtractedFieldProvenance<T> | undefined,
+    sVal: T,
+    sProv: ExtractedFieldProvenance<T> | undefined
+  ): { value: T; prov: ExtractedFieldProvenance<T> | undefined } => {
+    const pConf = pProv?.confidence ?? -1;
+    const sConf = sProv?.confidence ?? -1;
+    if (sConf > pConf) {
+      return { value: sVal, prov: sProv };
+    }
+    return { value: pVal, prov: pProv };
+  };
+
+  const reconcileField = <K extends ConflictableIdentityField>(
+    field: K,
+    pVal: string | null | undefined,
+    pProv: ExtractedFieldProvenance<string> | undefined,
+    sVal: string | null | undefined,
+    sProv: ExtractedFieldProvenance<string> | undefined,
+    areEqual: (a: string, b: string) => boolean
+  ): { value: string | null; prov: ExtractedFieldProvenance<string> | undefined } => {
+    if (conflictingFields.includes(field)) {
+      return { value: null, prov: undefined };
+    }
+    const hasP = typeof pVal === 'string' && pVal.trim().length > 0;
+    const hasS = typeof sVal === 'string' && sVal.trim().length > 0;
+    if (!hasP && !hasS) return { value: null, prov: undefined };
+    if (hasP && !hasS) return { value: pVal!, prov: pProv };
+    if (!hasP && hasS) return { value: sVal!, prov: sProv };
+    if (areEqual(pVal!, sVal!)) {
+      return pickHigherConf(pVal!, pProv, sVal!, sProv);
+    }
+    addConflict(field);
+    return { value: null, prov: undefined };
+  };
+
+  // Document number: exact normalized agreement required across scripts.
+  const docNum = reconcileField(
+    'documentNumber',
+    primary.fields.documentNumber,
+    primary.provenance.documentNumber,
+    secondary.fields.documentNumber,
+    secondary.provenance.documentNumber,
+    (a, b) =>
+      normalizeDocNumberForBilingualCompare(options.documentType, options.documentCountry, a) ===
+      normalizeDocNumberForBilingualCompare(options.documentType, options.documentCountry, b)
+  );
+
+  // Date of birth & issuing country
+  const dob = reconcileField(
+    'dateOfBirth',
+    primary.fields.dateOfBirth,
+    primary.provenance.dateOfBirth,
+    secondary.fields.dateOfBirth,
+    secondary.provenance.dateOfBirth,
+    (a, b) => a === b
+  );
+  const country = reconcileField(
+    'documentCountry',
+    primary.fields.documentCountry,
+    primary.provenance.documentCountry,
+    secondary.fields.documentCountry,
+    secondary.provenance.documentCountry,
+    (a, b) => a === b
+  );
+
+  // Issue date (informative field; clear on conflict without adding false error on unrelated checks)
+  let issueDate: string | null = null;
+  let issueDateProv: ExtractedFieldProvenance<string> | undefined;
+  if (primary.fields.issueDate && secondary.fields.issueDate) {
+    if (primary.fields.issueDate === secondary.fields.issueDate) {
+      const picked = pickHigherConf(
+        primary.fields.issueDate,
+        primary.provenance.issueDate,
+        secondary.fields.issueDate,
+        secondary.provenance.issueDate
+      );
+      issueDate = picked.value;
+      issueDateProv = picked.prov;
+    }
+  } else if (primary.fields.issueDate) {
+    issueDate = primary.fields.issueDate;
+    issueDateProv = primary.provenance.issueDate;
+  } else if (secondary.fields.issueDate) {
+    issueDate = secondary.fields.issueDate;
+    issueDateProv = secondary.provenance.issueDate;
+  }
+
+  // Expiry date + lifetime/permanent conflict check
+  const pPerm = primary.fields.permanentDocument === true;
+  const sPerm = secondary.fields.permanentDocument === true;
+  const expiryPermanentConflict =
+    (Boolean(primary.fields.expiryDate) && sPerm) ||
+    (Boolean(secondary.fields.expiryDate) && pPerm);
+
+  let expiryDate: string | null = null;
+  let expiryDateProv: ExtractedFieldProvenance<string> | undefined;
+  let permanentDocument: boolean | undefined;
+
+  if (expiryPermanentConflict || conflictingFields.includes('expiryDate')) {
+    addConflict('expiryDate');
+  } else {
+    const exp = reconcileField(
+      'expiryDate',
+      primary.fields.expiryDate,
+      primary.provenance.expiryDate,
+      secondary.fields.expiryDate,
+      secondary.provenance.expiryDate,
+      (a, b) => a === b
+    );
+    expiryDate = exp.value;
+    expiryDateProv = exp.prov;
+    if (!expiryDate && (pPerm || sPerm)) {
+      permanentDocument = true;
+    }
+  }
+
+  // Holder name: conflict if same script disagrees; keep primary Latin on bilingual cards.
+  let legalFullName: string | null = null;
+  let legalFullNameProv: ExtractedFieldProvenance<string> | undefined;
+  if (!conflictingFields.includes('legalFullName')) {
+    const pName = primary.fields.legalFullName;
+    const sName = secondary.fields.legalFullName;
+    if (pName && !sName) {
+      legalFullName = pName;
+      legalFullNameProv = primary.provenance.legalFullName;
+    } else if (!pName && sName) {
+      legalFullName = sName;
+      legalFullNameProv = secondary.provenance.legalFullName;
+    } else if (pName && sName) {
+      if (compareIdentityNames(pName, sName).matched) {
+        const picked = pickHigherConf(
+          pName,
+          primary.provenance.legalFullName,
+          sName,
+          secondary.provenance.legalFullName
+        );
+        legalFullName = picked.value;
+        legalFullNameProv = picked.prov;
+      } else {
+        const pScript = detectDominantNameScript(pName);
+        const sScript = detectDominantNameScript(sName);
+        if (pScript === sScript || pScript === 'MIXED' || sScript === 'MIXED') {
+          addConflict('legalFullName');
+        } else if (pScript === 'LATIN') {
+          // Bilingual card (e.g. English + Urdu): keep primary Latin name without guessing transliteration.
+          legalFullName = pName;
+          legalFullNameProv = primary.provenance.legalFullName;
+        } else {
+          legalFullName = sName;
+          legalFullNameProv = secondary.provenance.legalFullName;
+        }
+      }
+    }
+  }
+
+  // Cross-date sanity check after merging across scripts.
+  if (dob.value && issueDate && issueDate < dob.value) {
+    issueDate = null;
+    issueDateProv = undefined;
+  }
+  if (expiryDate && ((dob.value && expiryDate <= dob.value) || (issueDate && expiryDate < issueDate))) {
+    expiryDate = null;
+    expiryDateProv = undefined;
+    addConflict('expiryDate');
+  }
+
+  const provenance: NonNullable<NormalizedIdentityOcrResult['provenance']> = {};
+  if (legalFullName && legalFullNameProv) provenance.legalFullName = { ...legalFullNameProv, side };
+  if (docNum.value && docNum.prov) provenance.documentNumber = { ...docNum.prov, side };
+  if (dob.value && dob.prov) provenance.dateOfBirth = { ...dob.prov, side };
+  if (issueDate && issueDateProv) provenance.issueDate = { ...issueDateProv, side };
+  if (expiryDate && expiryDateProv) provenance.expiryDate = { ...expiryDateProv, side };
+  if (country.value && country.prov) provenance.documentCountry = { ...country.prov, side };
+
+  const ocrProfileId =
+    primary.fields.ocrProfileId && primary.fields.ocrProfileId !== GENERIC_DOCUMENT_PROFILE_ID
+      ? primary.fields.ocrProfileId
+      : secondary.fields.ocrProfileId ?? primary.fields.ocrProfileId;
+
+  const pageConfidence =
+    primary.normalizedResult.fields.confidence !== null
+      ? primary.normalizedResult.fields.confidence
+      : secondary.normalizedResult.fields.confidence;
+  const legacyConfidence = primary.fields.confidence ?? secondary.fields.confidence ?? null;
+
+  const acceptedFieldCount =
+    [legalFullName, dob.value, docNum.value, expiryDate, country.value].filter(
+      (v) => v !== null && v !== undefined
+    ).length + (permanentDocument === true ? 1 : 0);
+
+  const isUnreadable =
+    acceptedFieldCount === 0 &&
+    conflictingFields.length === 0 &&
+    primary.isUnreadable &&
+    secondary.isUnreadable;
+
+  const fields: LocalOcrExtractedFields = {
+    legalFullName,
+    dateOfBirth: dob.value,
+    ...(issueDate !== null ? { issueDate } : {}),
+    documentNumber: docNum.value,
+    expiryDate,
+    ...(permanentDocument === true ? { permanentDocument: true } : {}),
+    ...(ocrProfileId ? { ocrProfileId } : {}),
+    documentCountry: country.value,
+    confidence: legacyConfidence
+  };
+
+  const normalizedResult: NormalizedIdentityOcrResult = {
+    fields: {
+      legalFullName,
+      dateOfBirth: dob.value,
+      ...(issueDate !== null ? { issueDate } : {}),
+      documentNumber: docNum.value,
+      expiryDate,
+      documentCountry: country.value,
+      confidence: pageConfidence
+    },
+    provenance,
+    ...(conflictingFields.length > 0 ? { conflictingFields } : {}),
+    ...(permanentDocument === true ? { permanentDocument: true } : {}),
+    ...(ocrProfileId ? { ocrProfileId } : {}),
+    isUnreadable
+  };
+
+  return {
+    fields,
+    provenance,
+    normalizedResult,
+    extractedFieldCount: acceptedFieldCount,
+    isUnreadable,
+    detectedMrzFormat: primary.detectedMrzFormat,
+    mrzStatus: primary.mrzStatus,
+    ...(conflictingFields.length > 0 ? { conflictingFields } : {})
+  };
 }
 
 class BoundedSemaphore {
@@ -1076,11 +2460,24 @@ export function createLocalTesseractOcrExtractor(
   const minFieldConfidence = options.minFieldConfidence ?? LOCAL_OCR_MIN_FIELD_CONFIDENCE;
   const semaphore = new BoundedSemaphore(maxConcurrency, maxQueueSize);
 
-  const runSingleRecognition = async (
+  const enableAlternatePsmFallback = options.enableAlternatePsmFallback ?? true;
+  const enableOrientationFallback = options.enableOrientationFallback ?? true;
+
+  const runSingleSideRecognition = async (
     imageBuffer: Buffer,
-    assets: LocalOcrAssetStatus
-  ): Promise<{ text: string; confidence: number }> => {
-    const preprocessed = await preprocessImageForOcr(imageBuffer);
+    assets: LocalOcrAssetStatus,
+    documentType: IdentityDocumentType,
+    side: OcrImageSide,
+    documentCountry?: string | null,
+    timeoutBudgetMs?: number
+  ): Promise<ParsedIdentityOcrOutput & { recognizedUrduMarkers?: boolean }> => {
+    const preprocessed = await preprocessImageForOcrVariants(imageBuffer);
+    const effectiveTimeoutMs = Math.max(
+      1000,
+      Math.min(jobTimeoutMs, Math.floor(timeoutBudgetMs ?? jobTimeoutMs))
+    );
+    const deadlineMs = Date.now() + effectiveTimeoutMs;
+    let cancelled = false;
     let worker: Awaited<ReturnType<typeof createWorker>> | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1124,28 +2521,107 @@ export function createLocalTesseractOcrExtractor(
           errorHandler: () => {}
         });
 
-        await worker.setParameters({
-          tessedit_pageseg_mode: PSM.AUTO,
-          preserve_interword_spaces: '1'
-        });
-
-        const result = await worker.recognize(preprocessed);
-        return {
-          text: typeof result?.data?.text === 'string' ? result.data.text : '',
-          confidence:
-            typeof result?.data?.confidence === 'number' ? result.data.confidence : 0
+        const recognizeOnce = async (
+          img: Buffer,
+          psm: PSM
+        ): Promise<{
+          parsed: ParsedIdentityOcrOutput;
+          confidence: number;
+          score: number;
+          recognizedUrduMarkers: boolean;
+        }> => {
+          if (cancelled || !worker) {
+            throw new Error('OCR_TIMEOUT');
+          }
+          await worker.setParameters({
+            tessedit_pageseg_mode: psm,
+            preserve_interword_spaces: '1'
+          });
+          if (cancelled || !worker) {
+            throw new Error('OCR_TIMEOUT');
+          }
+          const result = await worker.recognize(img, {}, { text: true, blocks: true });
+          const text = typeof result?.data?.text === 'string' ? result.data.text : '';
+          const confidence =
+            typeof result?.data?.confidence === 'number' ? result.data.confidence : 0;
+          const ocrLines = Array.isArray(result?.data?.blocks)
+            ? extractOcrLinesFromTesseractBlocks(result.data.blocks)
+            : undefined;
+          const parsed = parseIdentityOcrText({
+            documentType,
+            documentCountry,
+            rawText: text,
+            confidencePercent: confidence,
+            minFieldConfidence,
+            side,
+            ocrLines
+          });
+          return {
+            parsed,
+            confidence,
+            score: scoreParsedOcrCandidate(parsed, confidence),
+            recognizedUrduMarkers: textHasUrduPakistanCnicMarkers(text)
+          };
         };
+
+        // Pass 0: Enhanced image with PSM.AUTO. Stop immediately if sufficient.
+        let best = await recognizeOnce(preprocessed.buffer, PSM.AUTO);
+        if (isSufficientOcrResult(best.parsed, side)) {
+          return { ...best.parsed, recognizedUrduMarkers: best.recognizedUrduMarkers };
+        }
+
+        // Bounded alternate PSM & clean fallback passes (single reused worker).
+        if (enableAlternatePsmFallback) {
+          if (!cancelled && deadlineMs - Date.now() >= LOCAL_OCR_MIN_FALLBACK_BUDGET_MS) {
+            const sparseTry = await recognizeOnce(preprocessed.buffer, PSM.SPARSE_TEXT);
+            if (shouldAdoptFallbackCandidate(best, sparseTry)) best = sparseTry;
+            if (isSufficientOcrResult(best.parsed, side)) {
+              return { ...best.parsed, recognizedUrduMarkers: best.recognizedUrduMarkers };
+            }
+          }
+          if (!cancelled && deadlineMs - Date.now() >= LOCAL_OCR_MIN_FALLBACK_BUDGET_MS) {
+            const cleanTry = await recognizeOnce(preprocessed.fallbackBuffer, PSM.SINGLE_BLOCK);
+            if (shouldAdoptFallbackCandidate(best, cleanTry)) best = cleanTry;
+            if (isSufficientOcrResult(best.parsed, side)) {
+              return { ...best.parsed, recognizedUrduMarkers: best.recognizedUrduMarkers };
+            }
+          }
+        }
+
+        // Bounded orientation fallback ONLY when no structured fields were extracted and confidence is low.
+        if (
+          enableOrientationFallback &&
+          best.parsed.extractedFieldCount === 0 &&
+          best.confidence < LOCAL_OCR_ORIENTATION_RETRY_CONFIDENCE_CEILING
+        ) {
+          const angles: readonly (180 | 90 | 270)[] = [180, 90, 270];
+          for (const angle of angles) {
+            if (cancelled || deadlineMs - Date.now() < LOCAL_OCR_MIN_FALLBACK_BUDGET_MS) {
+              break;
+            }
+            const rotatedBuf = await sharp(preprocessed.buffer).rotate(angle).png().toBuffer();
+            const rotTry = await recognizeOnce(rotatedBuf, PSM.AUTO);
+            if (shouldAdoptFallbackCandidate(best, rotTry)) best = rotTry;
+            if (isSufficientOcrResult(best.parsed, side)) {
+              return { ...best.parsed, recognizedUrduMarkers: best.recognizedUrduMarkers };
+            }
+          }
+        }
+
+        return { ...best.parsed, recognizedUrduMarkers: best.recognizedUrduMarkers };
       })();
 
       const timeoutPromise = new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
+          cancelled = true;
           void terminateWorker();
           reject(new Error('OCR_TIMEOUT'));
-        }, jobTimeoutMs);
+        }, effectiveTimeoutMs);
       });
 
       return await Promise.race([workPromise, timeoutPromise]);
     } finally {
+      cancelled = true;
       if (timer) clearTimeout(timer);
       await terminateWorker();
     }
@@ -1171,16 +2647,19 @@ export function createLocalTesseractOcrExtractor(
       //   local packs (for PASSPORT documents, primaryLanguages is always English-only).
       const useExplicitLanguage =
         options.language !== undefined && params.documentType !== 'PASSPORT';
+      const languagePlan = useExplicitLanguage
+        ? null
+        : resolveVerifiedLanguagePlan({
+            documentType: params.documentType,
+            documentCountry: params.documentCountry,
+            options: sourceOptions
+          });
       const langDirResult = useExplicitLanguage
         ? resolveUnifiedLocalLangDir(
             options.language!.trim().toLowerCase(),
             sourceOptions
           )
-        : resolveVerifiedLanguagePlan({
-            documentType: params.documentType,
-            documentCountry: params.documentCountry,
-            options: sourceOptions
-          }).primaryLangDir;
+        : languagePlan!.primaryLangDir;
 
       if (!langDirResult.ok) {
         return {
@@ -1200,6 +2679,88 @@ export function createLocalTesseractOcrExtractor(
         languages: langDirResult.languages,
         unified: langDirResult.unified,
         gzip: langDirResult.gzip
+      };
+
+      // Enable an independent secondary language pass (e.g. Urdu for PK + NATIONAL_ID)
+      // ONLY when the country/document profile explicitly lists that language AND its
+      // local language pack passed integrity verification.
+      const activeProfile = resolveDocumentProfile({
+        documentType: params.documentType,
+        documentCountry: params.documentCountry
+      });
+      const secondaryLangDir =
+        !useExplicitLanguage &&
+        params.documentType !== 'PASSPORT' &&
+        languagePlan?.secondaryLangDir?.ok &&
+        activeProfile &&
+        languagePlan.secondaryLangDir.languages.every((code) =>
+          activeProfile.config.ocrLanguages.includes(code)
+        )
+          ? languagePlan.secondaryLangDir
+          : null;
+      const secondaryAssets: LocalOcrAssetStatus | null = secondaryLangDir
+        ? {
+            available: true,
+            workerPath: runtime.workerPath,
+            coreDir: runtime.coreDir,
+            langPath: secondaryLangDir.langPath,
+            language: secondaryLangDir.languageString,
+            languages: secondaryLangDir.languages,
+            unified: secondaryLangDir.unified,
+            gzip: secondaryLangDir.gzip
+          }
+        : null;
+
+      const runSideWithOptionalSecondary = async (
+        imgBuffer: Buffer,
+        side: OcrImageSide
+      ): Promise<ParsedIdentityOcrOutput> => {
+        const sideStartedAt = Date.now();
+        const primaryParsed = await runSingleSideRecognition(
+          imgBuffer,
+          assets,
+          params.documentType,
+          side,
+          params.documentCountry,
+          jobTimeoutMs
+        );
+        if (!secondaryAssets) return primaryParsed;
+
+        const remainingMs = jobTimeoutMs - (Date.now() - sideStartedAt);
+        if (remainingMs < LOCAL_OCR_MIN_FALLBACK_BUDGET_MS) {
+          return primaryParsed;
+        }
+        try {
+          const secondaryParsed = await runSingleSideRecognition(
+            imgBuffer,
+            secondaryAssets,
+            params.documentType,
+            side,
+            params.documentCountry,
+            remainingMs
+          );
+          // Do not let an Urdu LSTM pass hallucinate over pure English pixels when the
+          // primary English pass already extracted structured fields and zero real Urdu
+          // CNIC labels/markers were recognized.
+          const isUrduPass = secondaryAssets.languages?.includes('urd') ?? false;
+          if (
+            isUrduPass &&
+            !secondaryParsed.recognizedUrduMarkers &&
+            !primaryParsed.isUnreadable &&
+            primaryParsed.extractedFieldCount > 0
+          ) {
+            return primaryParsed;
+          }
+          return mergeBilingualSideResults(primaryParsed, secondaryParsed, {
+            documentType: params.documentType,
+            documentCountry: params.documentCountry,
+            side
+          });
+        } catch {
+          // Safe English fallback: never fail the whole request if secondary pass fails,
+          // and never claim secondary OCR succeeded.
+          return primaryParsed;
+        }
       };
 
       if (
@@ -1224,14 +2785,10 @@ export function createLocalTesseractOcrExtractor(
           let primarySideResult: OcrSideExtractionResult;
           let frontParsed: ParsedIdentityOcrOutput | null = null;
           try {
-            const frontRec = await runSingleRecognition(params.frontOrDataPage, assets);
-            frontParsed = parseIdentityOcrText({
-              documentType: params.documentType,
-              rawText: frontRec.text,
-              confidencePercent: frontRec.confidence,
-              minFieldConfidence,
-              side: primarySide
-            });
+            frontParsed = await runSideWithOptionalSecondary(
+              params.frontOrDataPage,
+              primarySide
+            );
             primarySideResult = frontParsed.isUnreadable
               ? {
                   side: primarySide,
@@ -1286,14 +2843,10 @@ export function createLocalTesseractOcrExtractor(
               };
             } else {
               try {
-                const backRec = await runSingleRecognition(params.backImage, assets);
-                backParsed = parseIdentityOcrText({
-                  documentType: params.documentType,
-                  rawText: backRec.text,
-                  confidencePercent: backRec.confidence,
-                  minFieldConfidence,
-                  side: 'back'
-                });
+                backParsed = await runSideWithOptionalSecondary(
+                  params.backImage,
+                  'back'
+                );
                 backSideResult = backParsed.isUnreadable
                   ? {
                       side: 'back',

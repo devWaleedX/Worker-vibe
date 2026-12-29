@@ -58,16 +58,29 @@ export interface OcrLanguagePackDefinition {
    * real end-to-end OCR verification tests. In Phase 3A only `eng` is verified.
    */
   readonly verifiedAndEnabled: boolean;
+  /**
+   * Optional SHA-256 hex digest pinned for the bundled npm package's traineddata file.
+   * Verified when loading from the default installed `@tesseract.js-data/*` package.
+   */
+  readonly expectedSha256?: string;
 }
 
 /**
  * Declarative local OCR language pack catalog.
- * Only `eng` is enabled and verified in Phase 3A. Additional entries exist
- * solely for candidate planning and remain disabled until installed & tested.
+ * Only `eng` and `urd` are installed, integrity-verified, and enabled locally.
+ * Additional entries exist solely for candidate planning and remain disabled until installed & tested.
  */
 export const OCR_LANGUAGE_PACK_REGISTRY: Readonly<Record<string, OcrLanguagePackDefinition>> = {
   eng: { code: 'eng', displayName: 'English', script: 'LATIN', direction: 'ltr', npmPackage: '@tesseract.js-data/eng', verifiedAndEnabled: true },
-  urd: { code: 'urd', displayName: 'Urdu', script: 'ARABIC', direction: 'rtl', npmPackage: '@tesseract.js-data/urd', verifiedAndEnabled: false },
+  urd: {
+    code: 'urd',
+    displayName: 'Urdu',
+    script: 'ARABIC',
+    direction: 'rtl',
+    npmPackage: '@tesseract.js-data/urd',
+    verifiedAndEnabled: true,
+    expectedSha256: '9e1860440339543c935fca7cee2ce5ac742b1d1249c4ba5982385ce19d23096f'
+  },
   ara: { code: 'ara', displayName: 'Arabic', script: 'ARABIC', direction: 'rtl', npmPackage: '@tesseract.js-data/ara', verifiedAndEnabled: false },
   fas: { code: 'fas', displayName: 'Persian', script: 'ARABIC', direction: 'rtl', npmPackage: '@tesseract.js-data/fas', verifiedAndEnabled: false },
   pus: { code: 'pus', displayName: 'Pashto', script: 'ARABIC', direction: 'rtl', npmPackage: '@tesseract.js-data/pus', verifiedAndEnabled: false },
@@ -348,8 +361,9 @@ export function validateTrainedDataFile(params: {
   allowedRootRealPath: string;
   gzip: boolean;
   verifyGzipStream?: boolean;
+  expectedSha256?: string;
 }): TrainedDataValidationResult {
-  const { filePath, allowedRootRealPath, gzip, verifyGzipStream = false } = params;
+  const { filePath, allowedRootRealPath, gzip, verifyGzipStream = false, expectedSha256 } = params;
 
   if (isRemoteOrUnsupportedOcrPath(filePath)) {
     return { ok: false, reason: 'Remote or invalid OCR language file path rejected.' };
@@ -399,15 +413,23 @@ export function validateTrainedDataFile(params: {
       if (head[0] !== 0x1f || head[1] !== 0x8b || head[2] !== 0x08) {
         return { ok: false, reason: 'OCR language file failed gzip header verification.' };
       }
-      if (verifyGzipStream) {
+      if (expectedSha256 || verifyGzipStream) {
         const compressed = fs.readFileSync(realFilePath);
-        const raw = zlib.gunzipSync(compressed, { maxOutputLength: MAX_TRAINEDDATA_FILE_BYTES });
-        if (raw.length < MIN_TRAINEDDATA_RAW_BYTES) {
-          return { ok: false, reason: 'Decompressed OCR language file is unexpectedly small.' };
+        if (expectedSha256) {
+          const actualSha256 = crypto.createHash('sha256').update(compressed).digest('hex');
+          if (actualSha256 !== expectedSha256.toLowerCase()) {
+            return { ok: false, reason: 'OCR language file failed integrity checksum verification.' };
+          }
         }
-        const entryCount = raw.readUInt32LE(0);
-        if (entryCount < 1 || entryCount > 64) {
-          return { ok: false, reason: 'Decompressed OCR language file has an invalid header.' };
+        if (verifyGzipStream) {
+          const raw = zlib.gunzipSync(compressed, { maxOutputLength: MAX_TRAINEDDATA_FILE_BYTES });
+          if (raw.length < MIN_TRAINEDDATA_RAW_BYTES) {
+            return { ok: false, reason: 'Decompressed OCR language file is unexpectedly small.' };
+          }
+          const entryCount = raw.readUInt32LE(0);
+          if (entryCount < 1 || entryCount > 64) {
+            return { ok: false, reason: 'Decompressed OCR language file has an invalid header.' };
+          }
         }
       }
     } else {
@@ -665,7 +687,8 @@ function locateSingleLanguagePack(
       filePath: candidateFile,
       allowedRootRealPath: pkgRoot,
       gzip,
-      verifyGzipStream: options.verifyGzipStream
+      verifyGzipStream: options.verifyGzipStream ?? Boolean(def?.expectedSha256),
+      expectedSha256: gzip ? def?.expectedSha256 : undefined
     });
     if (!fileCheck.ok || !fileCheck.realPath) {
       return {

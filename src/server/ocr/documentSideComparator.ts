@@ -2,6 +2,10 @@ import type { IdentityDocumentType } from '../../shared/types.ts';
 import { compareIdentityNames, parseOcrDateToIso } from '../localOcr.ts';
 import { normalizeCountryCodeOrNull } from './countryRegistry.ts';
 import { normalizeMixedScriptNumericText } from './multilingualNormalizer.ts';
+import {
+  normalizePakistanCnicNumber,
+  PK_NATIONAL_ID_PROFILE_ID
+} from './profiles/pkNationalId.ts';
 import type {
   ExtractedFieldProvenance,
   OcrImageSide,
@@ -119,7 +123,17 @@ const MRZ_CHECK_DIGIT_COVERED_FIELDS = new Set<DocumentSideComparableField>([
   'expiryDate'
 ]);
 
+export const PK_NATIONAL_ID_PAIRING_POLICY_ID = PK_NATIONAL_ID_PROFILE_ID;
+
 const DEFAULT_PAIRING_POLICIES: readonly DocumentSidePairingPolicy[] = [
+  {
+    id: PK_NATIONAL_ID_PAIRING_POLICY_ID,
+    countries: ['PK'],
+    documentTypes: ['NATIONAL_ID'],
+    strongIdentifiers: ['documentNumber'],
+    backRequired: true,
+    allowsWeakPairing: false
+  },
   {
     id: 'default-national-id',
     countries: ['*'],
@@ -228,6 +242,15 @@ function getReliableSideField(
   }
 
   const fields = sideResult.result.fields;
+  const sideConflicts = sideResult.result.conflictingFields;
+  if (
+    Array.isArray(sideConflicts) &&
+    (sideConflicts as readonly string[]).includes(field)
+  ) {
+    // Ambiguous/conflicting OCR candidates on this side must never be treated as reliable.
+    return { present: true, reliable: false, value: null, checkDigitValidated: false };
+  }
+
   const rawVal = fields[field];
   if (typeof rawVal !== 'string' || rawVal.trim().length === 0) {
     return { present: false, reliable: false, value: null, checkDigitValidated: false };
@@ -497,8 +520,13 @@ export function compareDocumentSides(
     let matchDetail: DocumentSideFieldComparison['matchDetail'];
 
     if (field === 'documentNumber') {
-      const pNum = normalizeDocNumberForSideCompare(params.documentType, pField.value);
-      const bNum = normalizeDocNumberForSideCompare(params.documentType, bField.value);
+      const isPkCnicPolicy = policy.id === PK_NATIONAL_ID_PAIRING_POLICY_ID;
+      const pNum = isPkCnicPolicy
+        ? normalizePakistanCnicNumber(pField.value)
+        : normalizeDocNumberForSideCompare(params.documentType, pField.value);
+      const bNum = isPkCnicPolicy
+        ? normalizePakistanCnicNumber(bField.value)
+        : normalizeDocNumberForSideCompare(params.documentType, bField.value);
       if (!pNum || !bNum) {
         comparisonOutcome = 'UNRELIABLE';
       } else if (pNum === bNum) {

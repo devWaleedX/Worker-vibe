@@ -119,10 +119,10 @@ async function runTests() {
     const storageMod = await import('../src/server/identityStorage.ts');
     const idvMod = await import('../src/server/identityVerification.ts');
 
-    // 1. Only English is verified/enabled in Phase 3A (shared single source of truth)
-    assert.deepEqual(lpm.VERIFIED_OCR_LANGUAGES, ['eng']);
+    // 1. English and Urdu are verified/enabled locally (shared single source of truth)
+    assert.deepEqual(lpm.VERIFIED_OCR_LANGUAGES, ['eng', 'urd']);
     assert.equal(ocr.LOCAL_OCR_SUPPORTED_LANGUAGES, lpm.VERIFIED_OCR_LANGUAGES);
-    assert.deepEqual([...ocr.LOCAL_OCR_SUPPORTED_LANGUAGES], ['eng']);
+    assert.deepEqual([...ocr.LOCAL_OCR_SUPPORTED_LANGUAGES], ['eng', 'urd']);
 
     // 2. Installed English local pack resolution + strict gzip stream check
     const engRes = lpm.resolveUnifiedLocalLangDir('eng', { verifyGzipStream: true });
@@ -195,13 +195,13 @@ async function runTests() {
     assert.equal(tooMany.ok, false);
 
     // 4. Missing & unverified language rejection (never silently drops or claims support)
-    for (const lang of ['urd', 'ara', 'hin', 'rus', 'chi_sim', 'eng+urd']) {
+    for (const lang of ['ara', 'hin', 'rus', 'chi_sim', 'eng+ara']) {
       const res = lpm.resolveUnifiedLocalLangDir(lang);
       assert.equal(res.ok, false, `Expected unverified/uninstalled language "${lang}" to fail`);
     }
     // Even if file exists locally, unverified pack is rejected unless explicitly enabled/tested
-    const unverifiedOverride = lpm.resolveUnifiedLocalLangDir('urd', {
-      langPath: multiSameDir
+    const unverifiedOverride = lpm.resolveUnifiedLocalLangDir('ara', {
+      langPath: pkgAraDir
     });
     assert.equal(unverifiedOverride.ok, false);
 
@@ -314,8 +314,8 @@ async function runTests() {
     assert.deepEqual([...pkIdPlan.selection.primaryLanguages], ['eng']);
     assert.deepEqual([...pkIdPlan.selection.secondaryLanguages], ['urd']);
     assert.deepEqual(pkIdPlan.primaryLanguages, ['eng']);
-    assert.deepEqual(pkIdPlan.secondaryLanguages, []);
-    assert.deepEqual(pkIdPlan.missingSecondaryLanguages, ['urd']);
+    assert.deepEqual(pkIdPlan.secondaryLanguages, ['urd']);
+    assert.deepEqual(pkIdPlan.missingSecondaryLanguages, []);
 
     const saId = lpm.resolveLanguageCandidates({ documentType: 'NATIONAL_ID', documentCountry: 'SAU' });
     assert.deepEqual([...saId.secondaryLanguages], ['ara']);
@@ -384,7 +384,7 @@ async function runTests() {
 
     // Confirm missing language pack on extractor returns UNAVAILABLE (never fakes PASS)
     const missingLangExtractor = ocr.createLocalTesseractOcrExtractor({
-      language: 'urd'
+      language: 'ara'
     });
     const unavailRes = await missingLangExtractor.extract({
       documentType: 'NATIONAL_ID',

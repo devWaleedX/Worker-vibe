@@ -463,7 +463,7 @@ async function runTests() {
       documentCountry: 'PK',
       customPolicies
     }).id,
-    'default-national-id'
+    'pk-national-id-cnic'
   );
   // Unknown/invalid country never matches a country-specific profile
   const unknownCountryPolicy = resolveDocumentSidePairingPolicy({

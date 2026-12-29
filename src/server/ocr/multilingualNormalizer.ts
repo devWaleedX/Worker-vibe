@@ -199,6 +199,45 @@ export function normalizeArabicUrduForCompare(raw: string | null | undefined): s
     .trim();
 }
 
+const URDU_PUNCTUATION_BOUNDARY_REGEX = /^[\s:;|\-.,\u060C\u061B\u06D4\u066B\u066C]+|[\s|\u060C\u061B\u06D4]+$/g;
+const LATIN_LETTER_GLOBAL_REGEX = /[A-Za-z]/g;
+const ARABIC_URDU_LETTER_GLOBAL_REGEX = /[\u0620-\u064A\u066E-\u06D3\u06D5\u06EE-\u06EF\u06FA-\u06FF\u0750-\u077F\u08A0-\u08FF]/g;
+
+/**
+ * Strips leading/trailing Urdu and ASCII label punctuation (e.g. `،`, `؛`, `۔`, `:`, `|`)
+ * while preserving all internal Urdu characters, diacritics, ZWNJ (U+200C), and logical order.
+ */
+export function stripUrduLabelBoundaryPunctuation(raw: string | null | undefined): string {
+  if (typeof raw !== 'string' || raw.length === 0) return '';
+  return normalizeArabicUrduDisplay(raw).replace(URDU_PUNCTUATION_BOUNDARY_REGEX, '').trim();
+}
+
+/**
+ * Comparison-only Urdu normalization for label matching and CNIC text scanning.
+ * Preserves meaningful Urdu distinctions (آ, ے, ٹ, ڈ, ڑ, ں, ہ, ھ, پ, چ, ژ, گ) and ZWNJ.
+ */
+export function normalizeUrduForLabelMatch(raw: string | null | undefined): string {
+  if (typeof raw !== 'string' || raw.length === 0) return '';
+  return normalizeArabicUrduForCompare(normalizeUnicodeDigits(raw))
+    .replace(UNICODE_DASH_REGEX, '-');
+}
+
+/**
+ * Classifies whether a string is predominantly Latin, Arabic/Urdu, mixed, or other script.
+ * Used for safe bilingual name reconciliation without guessing transliterations.
+ */
+export function detectDominantNameScript(
+  raw: string | null | undefined
+): 'LATIN' | 'ARABIC_URDU' | 'MIXED' | 'OTHER' {
+  if (typeof raw !== 'string' || raw.length === 0) return 'OTHER';
+  const latinCount = raw.match(LATIN_LETTER_GLOBAL_REGEX)?.length ?? 0;
+  const arabicCount = raw.match(ARABIC_URDU_LETTER_GLOBAL_REGEX)?.length ?? 0;
+  if (latinCount > 0 && arabicCount > 0) return 'MIXED';
+  if (arabicCount > 0) return 'ARABIC_URDU';
+  if (latinCount > 0) return 'LATIN';
+  return 'OTHER';
+}
+
 /**
  * Normalizes RTL/mixed-script OCR lines containing embedded numeric values
  * (e.g., ID numbers or dates) by cleaning bidi wrappers/whitespace and

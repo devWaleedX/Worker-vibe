@@ -222,10 +222,10 @@ async function runTests() {
     // =========================================================================
     // 8. End-to-end integration & security rules
     // =========================================================================
-    // Normalization MUST NOT enable unsupported OCR languages!
-    assert.deepEqual(lpm.VERIFIED_OCR_LANGUAGES, ['eng']);
+    // Normalization alone MUST NOT enable unverified OCR languages; only eng + urd are verified locally.
+    assert.deepEqual(lpm.VERIFIED_OCR_LANGUAGES, ['eng', 'urd']);
     assert.equal(ocr.LOCAL_OCR_SUPPORTED_LANGUAGES, lpm.VERIFIED_OCR_LANGUAGES);
-    assert.deepEqual([...ocr.LOCAL_OCR_SUPPORTED_LANGUAGES], ['eng']);
+    assert.deepEqual([...ocr.LOCAL_OCR_SUPPORTED_LANGUAGES], ['eng', 'urd']);
 
     // Refactored normalizeUnicodeComparisonText() stays identical to normalizeArabicUrduForCompare()
     // / normalizeUnicodeDisplayText() across folding and digit-normalization modes.

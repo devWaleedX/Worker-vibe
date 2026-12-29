@@ -59,6 +59,7 @@ export interface UniversalExtractedIdentityFields {
   surname?: string | null;
   givenNames?: string | null;
   dateOfBirth: string | null; // YYYY-MM-DD
+  issueDate?: string | null; // YYYY-MM-DD (optional informative field when present)
   documentNumber: string | null;
   expiryDate: string | null; // YYYY-MM-DD
   documentCountry: string | null; // Canonical ISO-3166-1 alpha-2 when recognized
@@ -77,6 +78,7 @@ export interface NormalizedIdentityOcrResult {
     surname: ExtractedFieldProvenance<string>;
     givenNames: ExtractedFieldProvenance<string>;
     dateOfBirth: ExtractedFieldProvenance<string>;
+    issueDate: ExtractedFieldProvenance<string>;
     documentNumber: ExtractedFieldProvenance<string>;
     expiryDate: ExtractedFieldProvenance<string>;
     documentCountry: ExtractedFieldProvenance<string>;
@@ -89,6 +91,7 @@ export interface NormalizedIdentityOcrResult {
   detectedMrzFormat?: OcrMrzFormat | null;
   mrzStatus?: 'VALID' | 'INVALID' | 'NOT_FOUND';
   permanentDocument?: boolean;
+  ocrProfileId?: string;
   isUnreadable: boolean;
 }
 

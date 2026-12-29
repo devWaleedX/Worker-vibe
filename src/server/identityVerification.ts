@@ -45,6 +45,7 @@ import {
   resolveCanonicalCountry
 } from './ocr/countryRegistry.ts';
 import { compareDocumentSides } from './ocr/documentSideComparator.ts';
+import { isPermanentExpiryAllowed } from './ocr/documentProfiles.ts';
 import { normalizeUnicodeDigits } from './ocr/multilingualNormalizer.ts';
 import type {
   GlobalOcrExtractRequest,
@@ -121,6 +122,7 @@ export interface LocalOcrExtractedFields {
   surname?: string | null;
   givenNames?: string | null;
   dateOfBirth?: string | null; // YYYY-MM-DD
+  issueDate?: string | null; // YYYY-MM-DD (optional informative field)
   documentNumber?: string | null;
   expiryDate?: string | null; // YYYY-MM-DD
   documentCountry?: string | null;
@@ -128,6 +130,8 @@ export interface LocalOcrExtractedFields {
   sex?: 'M' | 'F' | 'X' | null;
   detectedMrzFormat?: OcrMrzFormat | null;
   mrzStatus?: 'VALID' | 'INVALID' | 'NOT_FOUND';
+  permanentDocument?: boolean;
+  ocrProfileId?: string;
   confidence?: number | null; // 0..1
 }
 
@@ -1968,7 +1972,8 @@ export async function runAutomatedIdentityChecks(params: {
     });
   }
 
-  // 7. Expiry checking (required valid future expiry date for supported document types)
+  // 7. Expiry checking (required valid future expiry date, or explicit high-confidence
+  //    permanent/lifetime validity strictly when authorized by an active country/document profile)
   if (ocrResult.status === 'EXTRACTED' && ocrResult.fields.expiryDate) {
     const expiry = normalizeUnicodeDigits(ocrResult.fields.expiryDate).trim();
     if (isValidCalendarDate(expiry)) {
@@ -1991,6 +1996,21 @@ export async function runAutomatedIdentityChecks(params: {
           'Extracted expiry date could not be parsed reliably. Please upload a clearer image showing the expiry date and resubmit.'
       });
     }
+  } else if (
+    ocrResult.status === 'EXTRACTED' &&
+    ocrResult.fields.permanentDocument === true &&
+    isPermanentExpiryAllowed(
+      params.documentType,
+      canonicalCountry ?? ocrResult.fields.documentCountry
+    )
+  ) {
+    checks.push({
+      check: 'DOCUMENT_EXPIRY_CHECK',
+      outcome: 'PASS',
+      severity: 'BLOCKING',
+      reason:
+        'Explicit lifetime/permanent validity marker was confidently extracted under the document expiry policy.'
+    });
   } else {
     checks.push({
       check: 'DOCUMENT_EXPIRY_CHECK',

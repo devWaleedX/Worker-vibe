@@ -180,8 +180,10 @@ async function runTests() {
     assert.equal(missingLangAssets.available, false);
     assert.match(String(missingLangAssets.reason), /missing/i);
 
-    const urduAssets = ocrMod.resolveLocalOcrAssets({ language: 'urd' });
-    assert.equal(urduAssets.available, false, 'Urdu must not be enabled without local language data');
+    const urduAssets = ocrMod.resolveLocalOcrAssets({ language: 'urd', verifyGzipStream: true });
+    assert.equal(urduAssets.available, true, 'Verified local Urdu pack should be available');
+    const unverifiedAraAssets = ocrMod.resolveLocalOcrAssets({ language: 'ara' });
+    assert.equal(unverifiedAraAssets.available, false, 'Arabic must not be enabled without verified local language data');
 
     // Remote workerPath/coreDir must also be rejected cleanly by shared runtime validator
     const remoteWorkerAssets = ocrMod.resolveLocalOcrAssets({
@@ -218,19 +220,19 @@ async function runTests() {
     });
     assert.equal(badCoreRes.status, 'UNAVAILABLE');
 
-    const explicitUrduExtractor = ocrMod.createLocalTesseractOcrExtractor({
-      language: 'urd'
+    const explicitUnverifiedExtractor = ocrMod.createLocalTesseractOcrExtractor({
+      language: 'ara'
     });
-    const explicitUrduRes = await explicitUrduExtractor.extract({
+    const explicitUnverifiedRes = await explicitUnverifiedExtractor.extract({
       documentType: 'NATIONAL_ID',
       documentCountry: 'PK',
       frontOrDataPage: dummyImg
     });
-    assert.equal(explicitUrduRes.status, 'UNAVAILABLE');
+    assert.equal(explicitUnverifiedRes.status, 'UNAVAILABLE');
 
     // PASSPORT must ignore explicit non-English language override and stay strictly English-only
     const passportOverrideExtractor = ocrMod.createLocalTesseractOcrExtractor({
-      language: 'urd'
+      language: 'ara'
     });
     const passportOverrideRes = await passportOverrideExtractor.extract({
       documentType: 'PASSPORT',

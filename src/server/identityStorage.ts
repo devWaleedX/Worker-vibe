@@ -316,6 +316,159 @@ export function computeSha256Hex(buffer: Buffer): string {
   return crypto.createHash('sha256').update(buffer).digest('hex');
 }
 
+export interface ImageSlotChecksumInput {
+  kind: IdentityDocumentKind;
+  buffer?: Buffer | null;
+  sha256Checksum?: string | null;
+}
+
+export interface DuplicateImageSlotPair {
+  firstKind: IdentityDocumentKind;
+  secondKind: IdentityDocumentKind;
+}
+
+export type DuplicateImageSlotCheckResult =
+  | { status: 'UNIQUE' }
+  | {
+      status: 'DUPLICATE';
+      duplicatePairs: DuplicateImageSlotPair[];
+      message: string;
+    }
+  | {
+      status: 'UNAVAILABLE';
+      reason: 'MISSING_CHECKSUM' | 'CHECKSUM_MISMATCH' | 'CHECKSUM_ERROR';
+      message: string;
+    };
+
+function formatImageSlotLabel(kind: IdentityDocumentKind): string {
+  switch (kind) {
+    case 'DOCUMENT_FRONT':
+      return 'document front';
+    case 'DOCUMENT_BACK':
+      return 'document back';
+    case 'DOCUMENT_DATA_PAGE':
+      return 'passport data page';
+    case 'SELFIE':
+      return 'selfie';
+  }
+}
+
+/**
+ * Compares SHA-256 checksums across distinct uploaded identity image slots using
+ * the actual image bytes (via computeSha256Hex) and/or persisted checksums.
+ * Never trusts filenames, file sizes, or client-provided metadata, and never
+ * leaks raw hashes in user-facing error messages. Fails closed if any slot's
+ * checksum is missing, invalid, mismatched, or cannot be computed.
+ */
+export function detectDuplicateIdentityImageSlots(
+  slots: readonly ImageSlotChecksumInput[]
+): DuplicateImageSlotCheckResult {
+  if (slots.length <= 1) {
+    return { status: 'UNIQUE' };
+  }
+
+  const seenByHash = new Map<string, IdentityDocumentKind>();
+  const duplicatePairs: DuplicateImageSlotPair[] = [];
+
+  for (const slot of slots) {
+    let digest: string;
+    const hasBufferProp = slot.buffer !== undefined && slot.buffer !== null;
+    const hasChecksumProp =
+      slot.sha256Checksum !== undefined && slot.sha256Checksum !== null;
+
+    if (hasBufferProp) {
+      if (!Buffer.isBuffer(slot.buffer) || slot.buffer.length === 0) {
+        return {
+          status: 'UNAVAILABLE',
+          reason: 'MISSING_CHECKSUM',
+          message:
+            'Unable to verify that all uploaded images are distinct because one or more image files could not be read. Please re-upload your images.'
+        };
+      }
+      try {
+        digest = computeSha256Hex(slot.buffer).toLowerCase();
+      } catch {
+        return {
+          status: 'UNAVAILABLE',
+          reason: 'CHECKSUM_ERROR',
+          message:
+            'Unable to verify that all uploaded images are distinct right now. Please try uploading your images again.'
+        };
+      }
+
+      if (hasChecksumProp) {
+        const normalizedProvided =
+          typeof slot.sha256Checksum === 'string'
+            ? slot.sha256Checksum.trim().toLowerCase()
+            : '';
+        if (!HEX_64_PATTERN.test(normalizedProvided)) {
+          return {
+            status: 'UNAVAILABLE',
+            reason: 'CHECKSUM_MISMATCH',
+            message:
+              'Unable to verify that all uploaded images are distinct because image integrity metadata is invalid. Please re-upload your images.'
+          };
+        }
+        const computedBuf = Buffer.from(digest, 'hex');
+        const providedBuf = Buffer.from(normalizedProvided, 'hex');
+        if (
+          computedBuf.length !== providedBuf.length ||
+          !crypto.timingSafeEqual(computedBuf, providedBuf)
+        ) {
+          return {
+            status: 'UNAVAILABLE',
+            reason: 'CHECKSUM_MISMATCH',
+            message:
+              'Unable to verify that all uploaded images are distinct because stored image integrity metadata did not match. Please re-upload your images.'
+          };
+        }
+      }
+    } else if (typeof slot.sha256Checksum === 'string') {
+      const normalizedProvided = slot.sha256Checksum.trim().toLowerCase();
+      if (!HEX_64_PATTERN.test(normalizedProvided)) {
+        return {
+          status: 'UNAVAILABLE',
+          reason: 'MISSING_CHECKSUM',
+          message:
+            'Unable to verify that all uploaded images are distinct because image checksum metadata is missing or invalid. Please re-upload your images.'
+        };
+      }
+      digest = normalizedProvided;
+    } else {
+      return {
+        status: 'UNAVAILABLE',
+        reason: 'MISSING_CHECKSUM',
+        message:
+          'Unable to verify that all uploaded images are distinct because image checksum metadata is missing. Please re-upload your images.'
+      };
+    }
+
+    const existingKind = seenByHash.get(digest);
+    if (existingKind && existingKind !== slot.kind) {
+      duplicatePairs.push({ firstKind: existingKind, secondKind: slot.kind });
+    } else if (!existingKind) {
+      seenByHash.set(digest, slot.kind);
+    }
+  }
+
+  if (duplicatePairs.length > 0) {
+    const pairDescriptions = duplicatePairs.map(
+      (p) => `${formatImageSlotLabel(p.firstKind)} and ${formatImageSlotLabel(p.secondKind)}`
+    );
+    const message =
+      duplicatePairs.length === 1
+        ? `The same image was uploaded for both ${pairDescriptions[0]}. Please upload a separate, distinct image for each required slot.`
+        : `The same image was uploaded for multiple document slots (${pairDescriptions.join('; ')}). Please upload a separate, distinct image for each required slot.`;
+    return {
+      status: 'DUPLICATE',
+      duplicatePairs,
+      message
+    };
+  }
+
+  return { status: 'UNIQUE' };
+}
+
 export interface ValidatedIdentityImage {
   buffer: Buffer;
   detectedMimeType: IdentityDocumentMimeType;

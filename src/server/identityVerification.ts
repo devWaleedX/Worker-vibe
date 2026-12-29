@@ -24,18 +24,34 @@ import {
   IDENTITY_MAX_FILE_SIZE_BYTES,
   IdentityStorageError,
   createLocalEncryptedIdentityStorage,
+  detectDuplicateIdentityImageSlots,
   getIdentityDocumentKindRequirement,
   storeIdentityDocumentWithMetadata,
   validateDocumentKindSet,
   validateIdentityImage,
   type ExternalIdentityVerificationProvider,
   type IdentityDocumentStorageAdapter,
-  type IdentityImageValidationInput
+  type IdentityImageValidationInput,
+  type ImageSlotChecksumInput
 } from './identityStorage.ts';
 import {
+  compareIdentityNames,
   getDefaultLocalOcrExtractor,
   normalizeCountryCodeOrName
 } from './localOcr.ts';
+import {
+  getCountryHashLookupVariants,
+  normalizeCountryCodeOrNull,
+  resolveCanonicalCountry
+} from './ocr/countryRegistry.ts';
+import { compareDocumentSides } from './ocr/documentSideComparator.ts';
+import { normalizeUnicodeDigits } from './ocr/multilingualNormalizer.ts';
+import type {
+  GlobalOcrExtractRequest,
+  NormalizedIdentityOcrResult,
+  OcrMrzFormat,
+  OcrSideExtractionResult
+} from './ocr/types.ts';
 
 export const DUPLICATE_CNIC_ERROR_MESSAGE =
   'An account already exists with this CNIC. You cannot create another Worker account using the same CNIC. Please sign in to your existing account or recover your account access.';
@@ -102,29 +118,42 @@ export interface IdentityCheckResult {
 
 export interface LocalOcrExtractedFields {
   legalFullName?: string | null;
+  surname?: string | null;
+  givenNames?: string | null;
   dateOfBirth?: string | null; // YYYY-MM-DD
   documentNumber?: string | null;
   expiryDate?: string | null; // YYYY-MM-DD
   documentCountry?: string | null;
+  nationality?: string | null;
+  sex?: 'M' | 'F' | 'X' | null;
+  detectedMrzFormat?: OcrMrzFormat | null;
+  mrzStatus?: 'VALID' | 'INVALID' | 'NOT_FOUND';
   confidence?: number | null; // 0..1
 }
 
+export interface LocalOcrSides {
+  primary: OcrSideExtractionResult;
+  back?: OcrSideExtractionResult;
+}
+
 export type LocalOcrResult =
-  | { status: 'EXTRACTED'; fields: LocalOcrExtractedFields; engine: string }
-  | { status: 'UNREADABLE'; reason: string }
-  | { status: 'UNAVAILABLE'; reason: string }
-  | { status: 'FAILED'; reason: string };
+  | {
+      status: 'EXTRACTED';
+      fields: LocalOcrExtractedFields;
+      engine: string;
+      provenance?: NormalizedIdentityOcrResult['provenance'];
+      sides?: LocalOcrSides;
+    }
+  | { status: 'UNREADABLE'; reason: string; sides?: LocalOcrSides }
+  | { status: 'UNAVAILABLE'; reason: string; sides?: LocalOcrSides }
+  | { status: 'FAILED'; reason: string; sides?: LocalOcrSides };
 
 /**
  * Pluggable local/free OCR contract. No remote network calls are made by default.
  */
 export interface LocalOcrExtractor {
   readonly engineName: string;
-  extract(params: {
-    documentType: IdentityDocumentType;
-    frontOrDataPage: Buffer;
-    backImage?: Buffer;
-  }): Promise<LocalOcrResult>;
+  extract(params: GlobalOcrExtractRequest): Promise<LocalOcrResult>;
 }
 
 export const REQUIRED_LOCAL_IDENTITY_CHECKS = [
@@ -135,7 +164,8 @@ export const REQUIRED_LOCAL_IDENTITY_CHECKS = [
   'EXISTING_ACCOUNT_DUPLICATE_CHECK',
   'LOCAL_OCR_EXTRACTION',
   'DOCUMENT_EXPIRY_CHECK',
-  'EXTRACTED_DETAILS_COMPARISON'
+  'EXTRACTED_DETAILS_COMPARISON',
+  'DOCUMENT_IMAGE_PAIRING_CHECK'
 ] as const;
 
 export const PAID_PROVIDER_CHECK_NAMES = [
@@ -442,7 +472,8 @@ export function normalizeDocumentNumber(
   documentType: IdentityDocumentType,
   raw: string
 ): string {
-  const cleaned = raw.replace(/[\s\-_.\/]+/g, '').toUpperCase();
+  const digitNormalized = normalizeUnicodeDigits(raw);
+  const cleaned = digitNormalized.replace(/[\s\-_.\/]+/g, '').toUpperCase();
   if (!/^[A-Z0-9]+$/.test(cleaned)) {
     throw new Error('Document number may only contain letters, digits, spaces, or hyphens.');
   }
@@ -460,9 +491,36 @@ export function hashDocumentNumber(
   documentType: IdentityDocumentType,
   normalizedDocumentNumber: string
 ): string {
-  // For CNIC/NATIONAL_ID, hash canonically so formatting variants collide identically.
-  const payload = `wv-idv-v1:${documentCountry.toUpperCase()}:${documentType}:${normalizedDocumentNumber}`;
+  // Deterministic HMAC helper. New writes always pass canonical ISO-2 from resolveCanonicalCountry().
+  // Legacy country strings are kept exact here so dual-lookup checks still match pre-Phase-1 hashes.
+  const payload = `wv-idv-v1:${documentCountry.replace(/\s+/g, ' ').trim().toUpperCase()}:${documentType}:${normalizedDocumentNumber}`;
   return crypto.createHmac('sha256', hmacSecret).update(payload, 'utf8').digest('hex');
+}
+
+/**
+ * Computes the canonical ISO-2 document hash plus deduplicated legacy alias hashes
+ * so pre-Phase-1 records hashed under e.g. "PAKISTAN" or "PAK" remain protected against duplicates.
+ */
+export function computeCompatibleDocumentHashes(
+  hmacSecret: string,
+  canonicalCountryIso2: string,
+  documentType: IdentityDocumentType,
+  normalizedDocumentNumber: string,
+  rawCountryInput?: string | null
+): { canonicalHash: string; allHashes: string[] } {
+  const canonical = normalizeCountryCodeOrNull(canonicalCountryIso2) ?? canonicalCountryIso2.trim().toUpperCase();
+  const variants = getCountryHashLookupVariants(canonical, rawCountryInput);
+  const allHashes: string[] = [];
+  for (const variant of variants) {
+    const h = hashDocumentNumber(hmacSecret, variant, documentType, normalizedDocumentNumber);
+    if (!allHashes.includes(h)) {
+      allHashes.push(h);
+    }
+  }
+  return {
+    canonicalHash: allHashes[0],
+    allHashes
+  };
 }
 
 function isValidCalendarDate(dateStr: string): boolean {
@@ -523,13 +581,13 @@ export function validateAndNormalizeIdentityMetadata(
     return { ok: false, error: 'You must be at least 18 years old to verify your identity.' };
   }
 
-  const documentCountry =
-    typeof input.documentCountry === 'string'
-      ? input.documentCountry.replace(/\s+/g, ' ').trim().toUpperCase()
-      : '';
-  if (documentCountry.length < 2 || documentCountry.length > 64) {
-    return { ok: false, error: 'Enter a valid document issuing country.' };
+  const rawCountry =
+    typeof input.documentCountry === 'string' ? input.documentCountry : '';
+  const countryResult = resolveCanonicalCountry(rawCountry);
+  if (!countryResult.ok) {
+    return { ok: false, error: countryResult.message };
   }
+  const documentCountry = countryResult.country.iso2;
 
   const rawDocNumber =
     typeof input.documentNumber === 'string' ? input.documentNumber.trim() : '';
@@ -679,30 +737,37 @@ export function getRequiredDocumentCategories(
   });
 }
 
+function normalizeHashList(hashes: string | readonly string[]): string[] {
+  const list = Array.isArray(hashes) ? hashes : [hashes];
+  return Array.from(new Set(list.filter((h) => typeof h === 'string' && h.length > 0)));
+}
+
 function findDuplicateDocumentHash(
   db: Database,
   userId: string,
-  documentNumberHash: string
+  documentNumberHashes: string | readonly string[]
 ): boolean {
+  const hashes = normalizeHashList(documentNumberHashes);
+  if (hashes.length === 0) return false;
+  const placeholders = hashes.map(() => '?').join(', ');
+
   const registryHit = queryOne<{ owner_user_id: string | null; status: string }>(
     db,
     `SELECT owner_user_id, status
      FROM identity_document_registry
-     WHERE document_number_hash = ?`,
-    [documentNumberHash]
+     WHERE document_number_hash IN (${placeholders})`,
+    hashes
   );
-  if (registryHit) {
-    if (registryHit.owner_user_id !== userId) {
-      return true;
-    }
+  if (registryHit && registryHit.owner_user_id !== userId) {
+    return true;
   }
 
   const verifHit = queryOne<{ user_id: string }>(
     db,
     `SELECT user_id
      FROM identity_verifications
-     WHERE document_number_hash = ? AND user_id != ?`,
-    [documentNumberHash, userId]
+     WHERE document_number_hash IN (${placeholders}) AND user_id != ?`,
+    [...hashes, userId]
   );
   return Boolean(verifHit);
 }
@@ -749,6 +814,8 @@ export function sanitizeLegacyCheckReason(
       return 'Detail comparison could not be completed because local OCR extraction was incomplete or unavailable. Please upload clearer images showing all printed text and resubmit.';
     case 'LOCAL_OCR_EXTRACTION':
       return 'Local OCR could not confidently read required document fields. Please upload clearer, well-lit document images and resubmit.';
+    case 'DOCUMENT_IMAGE_PAIRING_CHECK':
+      return 'Cross-image document pairing could not be completed. Please upload clearer front and back images of the same document and resubmit.';
     default:
       return reason
         .replace(/;?\s*manual\s+(admin\s+)?review\s+(is\s+)?required\.?/gi, '. Automated verification could not be completed; please upload clearer images and resubmit.')
@@ -1152,12 +1219,14 @@ export function upsertWorkerIdentityDraft(
     normalizedDocumentNumber,
     documentNumberLast4
   } = normalized.data;
-  const documentNumberHash = hashDocumentNumber(
-    hmacSecret,
-    documentCountry,
-    documentType,
-    normalizedDocumentNumber
-  );
+  const { canonicalHash: documentNumberHash, allHashes: compatibleHashes } =
+    computeCompatibleDocumentHashes(
+      hmacSecret,
+      documentCountry,
+      documentType,
+      normalizedDocumentNumber,
+      typeof input.documentCountry === 'string' ? input.documentCountry : null
+    );
 
   resolveLegacyPendingReviewForUser(db, userId, now);
 
@@ -1200,7 +1269,7 @@ export function upsertWorkerIdentityDraft(
     };
   }
 
-  if (findDuplicateDocumentHash(db, userId, documentNumberHash)) {
+  if (findDuplicateDocumentHash(db, userId, compatibleHashes)) {
     return {
       ok: false,
       status: 409,
@@ -1439,6 +1508,42 @@ export async function uploadWorkerIdentityDocument(params: {
     };
   }
 
+  const otherSlotRows = queryAll<IdentityDocumentDbRow>(
+    params.db,
+    `SELECT kind, sha256_checksum FROM identity_documents
+     WHERE verification_id = ? AND user_id = ? AND kind != ?`,
+    [verifRow.id, params.userId, kind]
+  );
+  if (
+    otherSlotRows.length > 0 &&
+    Buffer.isBuffer(params.file.buffer) &&
+    params.file.buffer.length > 0
+  ) {
+    const dupCheck = detectDuplicateIdentityImageSlots([
+      ...otherSlotRows.map((row) => ({
+        kind: row.kind,
+        sha256Checksum: row.sha256_checksum
+      })),
+      { kind, buffer: params.file.buffer }
+    ]);
+    if (dupCheck.status === 'DUPLICATE') {
+      return {
+        ok: false,
+        status: 400,
+        code: 'DUPLICATE_IMAGE_CONTENT',
+        error: dupCheck.message
+      };
+    }
+    if (dupCheck.status === 'UNAVAILABLE') {
+      return {
+        ok: false,
+        status: 500,
+        code: 'IMAGE_CHECKSUM_UNAVAILABLE',
+        error: dupCheck.message
+      };
+    }
+  }
+
   try {
     const storedResult = await storeIdentityDocumentWithMetadata({
       db: params.db,
@@ -1634,10 +1739,6 @@ export async function readWorkerOwnIdentityDocument(
 // Free/Local Automated Checks & Decision Engine
 // =============================================================================
 
-function normalizeCompareText(value: string): string {
-  return value.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
-}
-
 export async function runAutomatedIdentityChecks(params: {
   db: Database;
   userId: string;
@@ -1647,11 +1748,13 @@ export async function runAutomatedIdentityChecks(params: {
   documentCountry: string;
   documentNumberHash: string;
   documentNumberLast4: string;
+  compatibleDocumentHashes?: readonly string[];
   hmacSecret?: string;
   documents: Array<{
     kind: IdentityDocumentKind;
     mimeType: IdentityDocumentMimeType;
     buffer: Buffer;
+    sha256Checksum?: string | null;
   }>;
   deps?: IdentityVerificationDeps;
 }): Promise<IdentityCheckResult[]> {
@@ -1683,15 +1786,22 @@ export async function runAutomatedIdentityChecks(params: {
         : `Disallowed document images attached: ${kindCheck.disallowedKinds.join(', ')}.`
   });
 
-  // 3. Image quality & decoding validation on stored images
+  // 3. Image quality, decoding, and exact cross-slot duplicate content validation
   const qualityFailures: string[] = [];
+  const checksumInputs: ImageSlotChecksumInput[] = [];
   for (const doc of params.documents) {
     try {
-      await validateIdentityImage({
+      const validated = await validateIdentityImage({
         buffer: doc.buffer,
         declaredMimeType: doc.mimeType,
         requireDeclaredMimeType: true,
         requireFileExtension: false
+      });
+      checksumInputs.push({
+        kind: doc.kind,
+        buffer: validated.buffer,
+        sha256Checksum:
+          doc.sha256Checksum !== undefined ? doc.sha256Checksum : validated.sha256Checksum
       });
     } catch (err) {
       qualityFailures.push(
@@ -1699,26 +1809,52 @@ export async function runAutomatedIdentityChecks(params: {
       );
     }
   }
-  checks.push({
-    check: 'IMAGE_QUALITY_VALIDATION',
-    outcome:
-      params.documents.length === 0
-        ? 'FAIL'
-        : qualityFailures.length === 0
-          ? 'PASS'
-          : 'FAIL',
-    severity: 'BLOCKING',
-    reason:
-      qualityFailures.length === 0 && params.documents.length > 0
-        ? 'All uploaded images passed format, decoding, dimension, and basic quality checks.'
-        : qualityFailures.join(' ') || 'No images provided.'
-  });
+  if (params.documents.length === 0 || qualityFailures.length > 0) {
+    checks.push({
+      check: 'IMAGE_QUALITY_VALIDATION',
+      outcome: 'FAIL',
+      severity: 'BLOCKING',
+      reason: qualityFailures.join(' ') || 'No images provided.'
+    });
+  } else {
+    const duplicateImageCheck = detectDuplicateIdentityImageSlots(checksumInputs);
+    if (duplicateImageCheck.status === 'DUPLICATE') {
+      checks.push({
+        check: 'IMAGE_QUALITY_VALIDATION',
+        outcome: 'FAIL',
+        severity: 'BLOCKING',
+        reason: duplicateImageCheck.message
+      });
+    } else if (duplicateImageCheck.status === 'UNAVAILABLE') {
+      checks.push({
+        check: 'IMAGE_QUALITY_VALIDATION',
+        outcome: 'INCONCLUSIVE',
+        severity: 'ADVISORY',
+        reason: duplicateImageCheck.message
+      });
+    } else {
+      checks.push({
+        check: 'IMAGE_QUALITY_VALIDATION',
+        outcome: 'PASS',
+        severity: 'BLOCKING',
+        reason:
+          'All uploaded images passed format, decoding, dimension, distinct-image, and basic quality checks.'
+      });
+    }
+  }
 
-  // 4. Duplicate CNIC / document registry check (retains deleted Worker hashes)
+  const hashesToCheck = normalizeHashList(
+    params.compatibleDocumentHashes && params.compatibleDocumentHashes.length > 0
+      ? [params.documentNumberHash, ...params.compatibleDocumentHashes]
+      : params.documentNumberHash
+  );
+  const hashPlaceholders = hashesToCheck.map(() => '?').join(', ');
+
+  // 4. Duplicate CNIC / document registry check (retains deleted Worker hashes & legacy aliases)
   const registryDuplicate = queryOne<{ owner_user_id: string | null; status: string }>(
     params.db,
-    `SELECT owner_user_id, status FROM identity_document_registry WHERE document_number_hash = ?`,
-    [params.documentNumberHash]
+    `SELECT owner_user_id, status FROM identity_document_registry WHERE document_number_hash IN (${hashPlaceholders})`,
+    hashesToCheck
   );
   const isRegistryDup = Boolean(registryDuplicate && registryDuplicate.owner_user_id !== params.userId);
   checks.push({
@@ -1730,11 +1866,11 @@ export async function runAutomatedIdentityChecks(params: {
       : 'No duplicate government document hash found in registry.'
   });
 
-  // 5. Existing Worker account duplicate check
+  // 5. Existing Worker account duplicate check (canonical + legacy aliases)
   const accountDuplicate = queryOne<{ user_id: string }>(
     params.db,
-    `SELECT user_id FROM identity_verifications WHERE document_number_hash = ? AND user_id != ?`,
-    [params.documentNumberHash, params.userId]
+    `SELECT user_id FROM identity_verifications WHERE document_number_hash IN (${hashPlaceholders}) AND user_id != ?`,
+    [...hashesToCheck, params.userId]
   );
   checks.push({
     check: 'EXISTING_ACCOUNT_DUPLICATE_CHECK',
@@ -1746,6 +1882,7 @@ export async function runAutomatedIdentityChecks(params: {
   });
 
   // 6. Free/local OCR extraction (Tesseract.js running strictly locally with zero external network calls)
+  const canonicalCountry = normalizeCountryCodeOrNull(params.documentCountry);
   const ocrExtractor = params.deps?.ocrExtractor ?? getDefaultLocalOcrExtractor();
   const frontOrDataPage = params.documents.find((d) =>
     params.documentType === 'PASSPORT'
@@ -1761,6 +1898,7 @@ export async function runAutomatedIdentityChecks(params: {
     try {
       ocrResult = await ocrExtractor.extract({
         documentType: params.documentType,
+        documentCountry: canonicalCountry,
         frontOrDataPage: frontOrDataPage.buffer,
         backImage: backImage?.buffer
       });
@@ -1781,26 +1919,44 @@ export async function runAutomatedIdentityChecks(params: {
     if (!ocrResult.fields.legalFullName || ocrResult.fields.legalFullName.trim().length < 2) {
       missingCoreFields.push('legal full name');
     }
-    if (!ocrResult.fields.dateOfBirth || !isValidCalendarDate(ocrResult.fields.dateOfBirth)) {
+    const normalizedOcrDob = ocrResult.fields.dateOfBirth
+      ? normalizeUnicodeDigits(ocrResult.fields.dateOfBirth).trim()
+      : null;
+    if (!normalizedOcrDob || !isValidCalendarDate(normalizedOcrDob)) {
       missingCoreFields.push('date of birth');
     }
     if (!ocrResult.fields.documentNumber || ocrResult.fields.documentNumber.trim().length < 4) {
       missingCoreFields.push('document number');
     }
 
-    if (missingCoreFields.length === 0) {
+    const optionalBackNote =
+      params.documentType === 'PASSPORT' &&
+      ocrResult.sides?.back &&
+      ocrResult.sides.back.status !== 'EXTRACTED'
+        ? ` The optional passport back image could not be read (${ocrResult.sides.back.status}) and was not treated as a match.`
+        : '';
+
+    if (params.documentType === 'PASSPORT' && ocrResult.fields.mrzStatus === 'INVALID') {
+      checks.push({
+        check: 'LOCAL_OCR_EXTRACTION',
+        outcome: 'INCONCLUSIVE',
+        severity: 'ADVISORY',
+        reason:
+          `The passport machine-readable zone (MRZ) could not be validated. Please upload a clearer, unobstructed image of the passport data page and resubmit.${optionalBackNote}`
+      });
+    } else if (missingCoreFields.length === 0) {
       checks.push({
         check: 'LOCAL_OCR_EXTRACTION',
         outcome: 'PASS',
         severity: 'ADVISORY',
-        reason: `OCR extraction completed via ${ocrResult.engine}. Note: OCR alone does not prove government authenticity.`
+        reason: `OCR extraction completed via ${ocrResult.engine}.${optionalBackNote} Note: OCR alone does not prove government authenticity.`
       });
     } else {
       checks.push({
         check: 'LOCAL_OCR_EXTRACTION',
         outcome: 'INCONCLUSIVE',
         severity: 'ADVISORY',
-        reason: `Local OCR could not confidently read ${missingCoreFields.join(', ')}. Please upload clearer, well-lit document images and resubmit.`
+        reason: `Local OCR could not confidently read ${missingCoreFields.join(', ')}. Please upload clearer, well-lit document images and resubmit.${optionalBackNote}`
       });
     }
   } else {
@@ -1814,7 +1970,7 @@ export async function runAutomatedIdentityChecks(params: {
 
   // 7. Expiry checking (required valid future expiry date for supported document types)
   if (ocrResult.status === 'EXTRACTED' && ocrResult.fields.expiryDate) {
-    const expiry = ocrResult.fields.expiryDate.trim();
+    const expiry = normalizeUnicodeDigits(ocrResult.fields.expiryDate).trim();
     if (isValidCalendarDate(expiry)) {
       const todayIso = now.toISOString().slice(0, 10);
       const isExpired = expiry < todayIso;
@@ -1851,8 +2007,11 @@ export async function runAutomatedIdentityChecks(params: {
     const missingOrUnverifiedCore: string[] = [];
     const fields = ocrResult.fields;
 
-    if (fields.dateOfBirth && isValidCalendarDate(fields.dateOfBirth)) {
-      if (fields.dateOfBirth !== params.dateOfBirth) {
+    const normalizedExtractedDob = fields.dateOfBirth
+      ? normalizeUnicodeDigits(fields.dateOfBirth).trim()
+      : null;
+    if (normalizedExtractedDob && isValidCalendarDate(normalizedExtractedDob)) {
+      if (normalizedExtractedDob !== params.dateOfBirth) {
         mismatches.push('date of birth');
       }
     } else {
@@ -1860,10 +2019,13 @@ export async function runAutomatedIdentityChecks(params: {
     }
 
     if (fields.legalFullName && fields.legalFullName.trim().length >= 2) {
-      const submittedNorm = normalizeCompareText(params.legalFullName);
-      const extractedNorm = normalizeCompareText(fields.legalFullName);
-      if (submittedNorm !== extractedNorm) {
-        mismatches.push('legal full name');
+      const nameResult = compareIdentityNames(params.legalFullName, fields.legalFullName);
+      if (!nameResult.matched) {
+        if (nameResult.reason === 'EMPTY') {
+          missingOrUnverifiedCore.push('legal full name');
+        } else {
+          mismatches.push('legal full name');
+        }
       }
     } else {
       missingOrUnverifiedCore.push('legal full name');
@@ -1885,19 +2047,29 @@ export async function runAutomatedIdentityChecks(params: {
       } else if (!params.hmacSecret) {
         missingOrUnverifiedCore.push('document number verification');
       } else {
-        const extractedHash = hashDocumentNumber(
-          params.hmacSecret,
-          params.documentCountry,
-          params.documentType,
-          normalizedExtractedNumber
-        );
         const hex64 = /^[0-9a-f]{64}$/i;
+        const storedHashValid = hex64.test(params.documentNumberHash);
+        const storedHashBuf = storedHashValid
+          ? Buffer.from(params.documentNumberHash, 'hex')
+          : null;
+
+        // Check canonical ISO-2 hash first, plus legacy stored-country alias hashes
+        // strictly scoped to the same canonical issuing country.
+        const candidateCountry = canonicalCountry ?? params.documentCountry;
+        const candidateHashes = computeCompatibleDocumentHashes(
+          params.hmacSecret,
+          candidateCountry,
+          params.documentType,
+          normalizedExtractedNumber,
+          params.documentCountry
+        ).allHashes;
+
         const hashesMatch =
-          hex64.test(extractedHash) &&
-          hex64.test(params.documentNumberHash) &&
-          crypto.timingSafeEqual(
-            Buffer.from(extractedHash, 'hex'),
-            Buffer.from(params.documentNumberHash, 'hex')
+          storedHashBuf !== null &&
+          candidateHashes.some(
+            (candidateHex) =>
+              hex64.test(candidateHex) &&
+              crypto.timingSafeEqual(Buffer.from(candidateHex, 'hex'), storedHashBuf)
           );
         if (!hashesMatch) {
           mismatches.push('document number');
@@ -1955,7 +2127,131 @@ export async function runAutomatedIdentityChecks(params: {
     });
   }
 
-  // 9. Paid-provider checks (ALWAYS inactive — never make paid API calls or fake success)
+  // 9. Document-side pairing check (independent Phase 6B primary vs back results via Phase 6C comparator)
+  // Strictly compares independent side results in memory — never falls back to merged ocrResult.fields.
+  const primarySide = ocrResult.sides?.primary;
+  const backSide = ocrResult.sides?.back;
+
+  if (!backImage && !backSide) {
+    if (params.documentType === 'PASSPORT') {
+      if (primarySide) {
+        const passportNoBackCmp = compareDocumentSides({
+          documentType: params.documentType,
+          documentCountry: canonicalCountry,
+          primary: primarySide
+        });
+        if (
+          primarySide.status !== 'EXTRACTED' ||
+          !primarySide.result ||
+          primarySide.result.isUnreadable
+        ) {
+          checks.push({
+            check: 'DOCUMENT_IMAGE_PAIRING_CHECK',
+            outcome: 'INCONCLUSIVE',
+            severity: 'ADVISORY',
+            reason:
+              'Primary passport data page could not be reliably read for pairing verification. Please upload a clearer image and resubmit.'
+          });
+        } else if (passportNoBackCmp.reasonCode === 'OPTIONAL_BACK_NOT_PROVIDED') {
+          checks.push({
+            check: 'DOCUMENT_IMAGE_PAIRING_CHECK',
+            outcome: 'PASS',
+            severity: 'ADVISORY',
+            reason:
+              'Passport back image is optional and was not provided; cross-image document pairing was not required for this submission. No back-side comparison was performed. Note: OCR alone does not verify passport authenticity.'
+          });
+        } else {
+          checks.push({
+            check: 'DOCUMENT_IMAGE_PAIRING_CHECK',
+            outcome: 'INCONCLUSIVE',
+            severity: 'ADVISORY',
+            reason: passportNoBackCmp.reason
+          });
+        }
+      } else if (ocrResult.status === 'EXTRACTED') {
+        checks.push({
+          check: 'DOCUMENT_IMAGE_PAIRING_CHECK',
+          outcome: 'PASS',
+          severity: 'ADVISORY',
+          reason:
+            'Passport back image is optional and was not provided; cross-image document pairing was not required for this submission. No back-side comparison was performed. Note: OCR alone does not verify passport authenticity.'
+        });
+      } else {
+        checks.push({
+          check: 'DOCUMENT_IMAGE_PAIRING_CHECK',
+          outcome: 'INCONCLUSIVE',
+          severity: 'ADVISORY',
+          reason:
+            'Document-side pairing verification could not be completed because the passport data page could not be reliably extracted.'
+        });
+      }
+    } else {
+      checks.push({
+        check: 'DOCUMENT_IMAGE_PAIRING_CHECK',
+        outcome: 'FAIL',
+        severity: 'BLOCKING',
+        reason: 'Required back image was not provided for cross-image document pairing.'
+      });
+    }
+  } else if (primarySide && backSide) {
+    const pairingComparison = compareDocumentSides({
+      documentType: params.documentType,
+      documentCountry: canonicalCountry,
+      primary: primarySide,
+      back: backSide
+    });
+    if (pairingComparison.outcome === 'STRONG_MATCH') {
+      checks.push({
+        check: 'DOCUMENT_IMAGE_PAIRING_CHECK',
+        outcome: 'PASS',
+        severity: 'ADVISORY',
+        reason: pairingComparison.reason
+      });
+    } else if (
+      pairingComparison.outcome === 'MISMATCH' ||
+      pairingComparison.reasonCode === 'BACK_IMAGE_MISSING'
+    ) {
+      checks.push({
+        check: 'DOCUMENT_IMAGE_PAIRING_CHECK',
+        outcome: 'FAIL',
+        severity: 'BLOCKING',
+        reason: pairingComparison.reason
+      });
+    } else {
+      checks.push({
+        check: 'DOCUMENT_IMAGE_PAIRING_CHECK',
+        outcome: 'INCONCLUSIVE',
+        severity: 'ADVISORY',
+        reason: pairingComparison.reason
+      });
+    }
+  } else if (ocrResult.status === 'UNREADABLE') {
+    checks.push({
+      check: 'DOCUMENT_IMAGE_PAIRING_CHECK',
+      outcome: 'INCONCLUSIVE',
+      severity: 'ADVISORY',
+      reason:
+        'Cross-image document pairing could not be completed because at least one uploaded document image was unreadable. Please upload clearer images and resubmit.'
+    });
+  } else if (ocrResult.status === 'UNAVAILABLE' || ocrResult.status === 'FAILED') {
+    checks.push({
+      check: 'DOCUMENT_IMAGE_PAIRING_CHECK',
+      outcome: 'INCONCLUSIVE',
+      severity: 'ADVISORY',
+      reason:
+        'Cross-image document pairing could not be completed because independent local OCR extraction was unavailable or failed. Please try resubmitting later.'
+    });
+  } else {
+    checks.push({
+      check: 'DOCUMENT_IMAGE_PAIRING_CHECK',
+      outcome: 'INCONCLUSIVE',
+      severity: 'ADVISORY',
+      reason:
+        'Independent primary and back OCR results were not available for cross-image document pairing. Please upload clearer images and resubmit.'
+    });
+  }
+
+  // 10. Paid-provider checks (ALWAYS inactive — never make paid API calls or fake success)
   const providerMessage =
     'External verification provider is not configured. No automated face match, duplicate face, liveness, or government document authenticity check was performed.';
   checks.push(
@@ -2158,6 +2454,7 @@ export async function submitWorkerIdentityVerification(params: {
   let dateOfBirth: string;
   let documentCountry: string;
   let documentNumberHash: string;
+  let compatibleHashes: string[];
   let documentNumberLast4: string;
 
   let hmacSecret: string;
@@ -2183,18 +2480,25 @@ export async function submitWorkerIdentityVerification(params: {
     dateOfBirth = normalized.data.dateOfBirth;
     documentCountry = normalized.data.documentCountry;
     documentNumberLast4 = normalized.data.documentNumberLast4;
-    documentNumberHash = hashDocumentNumber(
+    const computed = computeCompatibleDocumentHashes(
       hmacSecret,
       documentCountry,
       documentType,
-      normalized.data.normalizedDocumentNumber
+      normalized.data.normalizedDocumentNumber,
+      typeof params.metadataInput.documentCountry === 'string'
+        ? params.metadataInput.documentCountry
+        : null
     );
+    documentNumberHash = computed.canonicalHash;
+    compatibleHashes = computed.allHashes;
   } else if (existing) {
     documentType = existing.document_type;
     legalFullName = existing.legal_full_name;
     dateOfBirth = existing.date_of_birth;
-    documentCountry = existing.document_country;
+    documentCountry =
+      normalizeCountryCodeOrNull(existing.document_country) ?? existing.document_country;
     documentNumberHash = existing.document_number_hash;
+    compatibleHashes = [existing.document_number_hash];
     documentNumberLast4 = existing.document_number_last4;
   } else {
     return {
@@ -2205,8 +2509,8 @@ export async function submitWorkerIdentityVerification(params: {
     };
   }
 
-  // Duplicate CNIC detection BEFORE storing any uploaded files
-  if (findDuplicateDocumentHash(params.db, params.userId, documentNumberHash)) {
+  // Duplicate CNIC detection BEFORE storing any uploaded files (canonical + legacy aliases)
+  if (findDuplicateDocumentHash(params.db, params.userId, compatibleHashes)) {
     return {
       ok: false,
       status: 409,
@@ -2223,6 +2527,7 @@ export async function submitWorkerIdentityVerification(params: {
     kind: IdentityDocumentKind;
     mimeType: IdentityDocumentMimeType;
     buffer: Buffer;
+    sha256Checksum: string;
     originalFileName: string;
   }> = [];
 
@@ -2269,6 +2574,7 @@ export async function submitWorkerIdentityVerification(params: {
           kind,
           mimeType: validImg.detectedMimeType,
           buffer: validImg.buffer,
+          sha256Checksum: validImg.sha256Checksum,
           originalFileName: f.originalFileName
         });
       } catch (err) {
@@ -2338,17 +2644,24 @@ export async function submitWorkerIdentityVerification(params: {
     kind: IdentityDocumentKind;
     mimeType: IdentityDocumentMimeType;
     buffer: Buffer;
+    sha256Checksum?: string | null;
   }> = validatedInlineFiles.map((f) => ({
     kind: f.kind,
     mimeType: f.mimeType,
-    buffer: f.buffer
+    buffer: f.buffer,
+    sha256Checksum: f.sha256Checksum
   }));
 
   for (const row of existingDocRows) {
     if (inlineKinds.has(row.kind)) continue;
     try {
       const decrypted = await storage.getDecrypted(row.storage_key);
-      docsForChecks.push({ kind: row.kind, mimeType: row.mime_type, buffer: decrypted });
+      docsForChecks.push({
+        kind: row.kind,
+        mimeType: row.mime_type,
+        buffer: decrypted,
+        sha256Checksum: row.sha256_checksum
+      });
     } catch {
       return {
         ok: false,
@@ -2372,6 +2685,7 @@ export async function submitWorkerIdentityVerification(params: {
     documentCountry,
     documentNumberHash,
     documentNumberLast4,
+    compatibleDocumentHashes: compatibleHashes,
     hmacSecret,
     documents: docsForChecks,
     deps: params.deps
@@ -2418,8 +2732,8 @@ export async function submitWorkerIdentityVerification(params: {
       verification: IdentityVerificationDbRow;
       documents: IdentityDocumentDbRow[];
     }>(params.db, () => {
-      // Re-check duplicate inside transaction
-      if (findDuplicateDocumentHash(params.db, params.userId, documentNumberHash)) {
+      // Re-check duplicate inside transaction (canonical + legacy aliases)
+      if (findDuplicateDocumentHash(params.db, params.userId, compatibleHashes)) {
         const dupErr = new Error(DUPLICATE_CNIC_ERROR_MESSAGE);
         (dupErr as { code?: string }).code = 'DUPLICATE_CNIC';
         throw dupErr;

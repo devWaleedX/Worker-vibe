@@ -109,9 +109,14 @@ function buildTd3MrzLines(params: {
   const dobCheck = mrzCheckDigit(params.dobYyMmDd);
   const expCheck = mrzCheckDigit(params.expiryYyMmDd);
   const docCheck = mrzCheckDigit(docField);
-  const line2 = `${docField}${docCheck}${country}${params.dobYyMmDd}${dobCheck}M${params.expiryYyMmDd}${expCheck}<<<<<<<<<<<<<<00`
-    .padEnd(44, '<')
-    .slice(0, 44);
+  const optionalData = '<'.repeat(14);
+  const optionalCheck = mrzCheckDigit(optionalData);
+  const docAndCheck = `${docField}${docCheck}`;
+  const dobAndCheck = `${params.dobYyMmDd}${dobCheck}`;
+  const expAndCheck = `${params.expiryYyMmDd}${expCheck}`;
+  const optAndCheck = `${optionalData}${optionalCheck}`;
+  const compositeCheck = mrzCheckDigit(`${docAndCheck}${dobAndCheck}${expAndCheck}${optAndCheck}`);
+  const line2 = `${docAndCheck}${country}${dobAndCheck}M${expAndCheck}${optAndCheck}${compositeCheck}`;
   return [line1, line2];
 }
 
@@ -177,6 +182,63 @@ async function runTests() {
 
     const urduAssets = ocrMod.resolveLocalOcrAssets({ language: 'urd' });
     assert.equal(urduAssets.available, false, 'Urdu must not be enabled without local language data');
+
+    // Remote workerPath/coreDir must also be rejected cleanly by shared runtime validator
+    const remoteWorkerAssets = ocrMod.resolveLocalOcrAssets({
+      workerPath: 'https://cdn.example.com/worker.js'
+    });
+    assert.equal(remoteWorkerAssets.available, false);
+    assert.match(String(remoteWorkerAssets.reason), /local filesystem/i);
+
+    const remoteCoreAssets = ocrMod.resolveLocalOcrAssets({
+      coreDir: 'file:///tmp/core'
+    });
+    assert.equal(remoteCoreAssets.available, false);
+    assert.match(String(remoteCoreAssets.reason), /local filesystem/i);
+
+    // extract() must fail closed to UNAVAILABLE for invalid runtime assets and unverified explicit language
+    const dummyImg = Buffer.from([1, 2, 3]);
+    const badWorkerExtractor = ocrMod.createLocalTesseractOcrExtractor({
+      workerPath: 'https://cdn.example.com/worker.js'
+    });
+    const badWorkerRes = await badWorkerExtractor.extract({
+      documentType: 'NATIONAL_ID',
+      documentCountry: 'PK',
+      frontOrDataPage: dummyImg
+    });
+    assert.equal(badWorkerRes.status, 'UNAVAILABLE');
+
+    const badCoreExtractor = ocrMod.createLocalTesseractOcrExtractor({
+      coreDir: emptyLangDir
+    });
+    const badCoreRes = await badCoreExtractor.extract({
+      documentType: 'NATIONAL_ID',
+      documentCountry: 'PK',
+      frontOrDataPage: dummyImg
+    });
+    assert.equal(badCoreRes.status, 'UNAVAILABLE');
+
+    const explicitUrduExtractor = ocrMod.createLocalTesseractOcrExtractor({
+      language: 'urd'
+    });
+    const explicitUrduRes = await explicitUrduExtractor.extract({
+      documentType: 'NATIONAL_ID',
+      documentCountry: 'PK',
+      frontOrDataPage: dummyImg
+    });
+    assert.equal(explicitUrduRes.status, 'UNAVAILABLE');
+
+    // PASSPORT must ignore explicit non-English language override and stay strictly English-only
+    const passportOverrideExtractor = ocrMod.createLocalTesseractOcrExtractor({
+      language: 'urd'
+    });
+    const passportOverrideRes = await passportOverrideExtractor.extract({
+      documentType: 'PASSPORT',
+      documentCountry: 'PK',
+      frontOrDataPage: dummyImg
+    });
+    // Should pass asset/language checks (English) and fail honestly on invalid image buffer
+    assert.equal(passportOverrideRes.status, 'UNREADABLE');
 
     // 2. Unit tests for parser & date/country normalization
     assert.equal(ocrMod.parseOcrDateToIso('15.03.1994', 'dob'), '1994-03-15');
@@ -387,8 +449,12 @@ async function runTests() {
       // 4. End-to-end integration via submitWorkerIdentityVerification (default real Tesseract OCR!)
       const selfie = await makeValidSelfie();
       const cnicBackSimple = await makeSyntheticTextImage(['SAMPLE BACK CARD', 'PAKISTAN']);
+      const cnicBackMatching = await makeSyntheticTextImage([
+        'ISLAMIC REPUBLIC OF PAKISTAN',
+        'Identity Number: 42101-7654321-2'
+      ]);
 
-      // 4a. Valid matching CNIC + future expiry -> all required local checks PASS -> APPROVED (Option A), paid checks stay PROVIDER_NOT_CONFIGURED
+      // 4a. Valid matching CNIC + matching back + future expiry -> all required local checks PASS -> APPROVED (Option A), paid checks stay PROVIDER_NOT_CONFIGURED
       seedPaidWorker('ocr-match');
       const matchSubmit = await idvMod.submitWorkerIdentityVerification({
         db,
@@ -402,7 +468,7 @@ async function runTests() {
         },
         uploadedFiles: [
           { fieldName: 'DOCUMENT_FRONT', originalFileName: 'f.png', declaredMimeType: 'image/png', buffer: cnicFront },
-          { fieldName: 'DOCUMENT_BACK', originalFileName: 'b.png', declaredMimeType: 'image/png', buffer: cnicBackSimple },
+          { fieldName: 'DOCUMENT_BACK', originalFileName: 'b.png', declaredMimeType: 'image/png', buffer: cnicBackMatching },
           { fieldName: 'SELFIE', originalFileName: 's.png', declaredMimeType: 'image/png', buffer: selfie }
         ],
         deps: { storage, hmacSecret: TEST_HMAC_SECRET, now: () => fixedNow }
@@ -414,6 +480,7 @@ async function runTests() {
         assert.equal(byName.get('LOCAL_OCR_EXTRACTION')?.outcome, 'PASS');
         assert.equal(byName.get('DOCUMENT_EXPIRY_CHECK')?.outcome, 'PASS');
         assert.equal(byName.get('EXTRACTED_DETAILS_COMPARISON')?.outcome, 'PASS');
+        assert.equal(byName.get('DOCUMENT_IMAGE_PAIRING_CHECK')?.outcome, 'PASS');
         assert.equal(byName.get('FACE_MATCH')?.outcome, 'PROVIDER_NOT_CONFIGURED');
         assert.equal(byName.get('DUPLICATE_FACE_DETECTION')?.outcome, 'PROVIDER_NOT_CONFIGURED');
         assert.equal(byName.get('LIVENESS_DETECTION')?.outcome, 'PROVIDER_NOT_CONFIGURED');

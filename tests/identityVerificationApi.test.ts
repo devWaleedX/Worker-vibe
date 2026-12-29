@@ -713,7 +713,7 @@ async function runTests() {
     assert.equal(decisionIncomplete.decision, 'RESUBMISSION_REQUIRED');
     assert.equal(/manual\s+(admin\s+)?review/i.test(decisionIncomplete.reason), false);
 
-    // 13b. All 8 required local checks PASS + 4 paid checks PROVIDER_NOT_CONFIGURED -> APPROVED with honest disclosure
+    // 13b. All 9 required local checks PASS + 4 paid checks PROVIDER_NOT_CONFIGURED -> APPROVED with honest disclosure
     const decisionApproved = evaluateIdentityDecision({
       checks: [
         { check: 'DOCUMENT_TYPE_VALIDATION', outcome: 'PASS', severity: 'BLOCKING', reason: 'ok' },
@@ -724,6 +724,7 @@ async function runTests() {
         { check: 'LOCAL_OCR_EXTRACTION', outcome: 'PASS', severity: 'ADVISORY', reason: 'ok' },
         { check: 'DOCUMENT_EXPIRY_CHECK', outcome: 'PASS', severity: 'BLOCKING', reason: 'ok' },
         { check: 'EXTRACTED_DETAILS_COMPARISON', outcome: 'PASS', severity: 'ADVISORY', reason: 'ok' },
+        { check: 'DOCUMENT_IMAGE_PAIRING_CHECK', outcome: 'PASS', severity: 'ADVISORY', reason: 'ok' },
         { check: 'FACE_MATCH', outcome: 'PROVIDER_NOT_CONFIGURED', severity: 'ADVISORY', reason: 'off' },
         { check: 'DUPLICATE_FACE_DETECTION', outcome: 'PROVIDER_NOT_CONFIGURED', severity: 'ADVISORY', reason: 'off' },
         { check: 'LIVENESS_DETECTION', outcome: 'PROVIDER_NOT_CONFIGURED', severity: 'ADVISORY', reason: 'off' },

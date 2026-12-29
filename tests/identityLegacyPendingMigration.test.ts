@@ -342,15 +342,48 @@ async function runTests() {
     const passingOcr: LocalOcrExtractor = {
       engineName: 'test-passing-ocr',
       async extract() {
+        const fields = {
+          legalFullName: 'Ayesha Khan',
+          dateOfBirth: '1994-05-12',
+          documentNumber: '42101-1234567-1',
+          documentCountry: 'PK',
+          expiryDate: '2032-05-12',
+          confidence: 0.92
+        };
         return {
           status: 'EXTRACTED',
           engine: 'test-passing-ocr',
-          fields: {
-            legalFullName: 'Ayesha Khan',
-            dateOfBirth: '1994-05-12',
-            documentNumber: '42101-1234567-1',
-            documentCountry: 'PK',
-            expiryDate: '2032-05-12'
+          fields,
+          sides: {
+            primary: {
+              side: 'front',
+              status: 'EXTRACTED',
+              result: {
+                fields,
+                provenance: {},
+                mrzStatus: 'NOT_FOUND',
+                detectedMrzFormat: null,
+                isUnreadable: false
+              }
+            },
+            back: {
+              side: 'back',
+              status: 'EXTRACTED',
+              result: {
+                fields: {
+                  legalFullName: null,
+                  dateOfBirth: null,
+                  documentNumber: '42101-1234567-1',
+                  expiryDate: null,
+                  documentCountry: 'PK',
+                  confidence: 0.9
+                },
+                provenance: {},
+                mrzStatus: 'NOT_FOUND',
+                detectedMrzFormat: null,
+                isUnreadable: false
+              }
+            }
           }
         };
       }

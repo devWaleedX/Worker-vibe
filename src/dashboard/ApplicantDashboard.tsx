@@ -335,10 +335,28 @@ export function ApplicantProfilePage() {
   };
 
   const handleDeleteAccount = async () => {
-    await apiFetch('/applicant/account', { method: 'DELETE' });
-    setUser(null);
-    showToast('Your account and personal records have been deactivated.', 'info');
-    navigate('/');
+    try {
+      const res = await apiFetch<{
+        deleted: boolean;
+        storageCleanupComplete?: boolean;
+        pendingStorageDeletions?: number;
+        warning?: string;
+      }>('/applicant/account', { method: 'DELETE' });
+      queryClient.clear();
+      setUser(null);
+      if (res.storageCleanupComplete === false) {
+        showToast(
+          res.warning ||
+            `Your account was deleted, but ${res.pendingStorageDeletions ?? 1} identity file(s) remain queued for cleanup retry.`,
+          'error'
+        );
+      } else {
+        showToast('Your account and personal identity records have been permanently deleted.', 'info');
+      }
+      navigate('/');
+    } catch (err) {
+      showToast((err as Error).message || 'Unable to delete account right now.', 'error');
+    }
   };
 
   return (

@@ -1,6 +1,10 @@
 import crypto from 'node:crypto';
 import type { Database } from 'sql.js';
 import { queryAll, queryOne, runStmt } from './db.ts';
+import {
+  deleteUserIdentityDatabaseRecordsTx,
+  getUserIdentityDependentCounts
+} from './identityAccountCleanup.ts';
 import type { UserRole } from '../shared/types.ts';
 
 export const DEV_RESET_CONFIRMATION_PHRASE = 'DELETE ALL TEST ACCOUNTS';
@@ -22,7 +26,7 @@ const RUNTIME_USER_UUID_RE =
   /^usr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // Ordered child tables explicitly cleared before deleting from users.
-const DEPENDENT_USER_TABLES = [
+export const DEPENDENT_USER_TABLES = [
   'applications',
   'project_proposals',
   'saved_opportunities',
@@ -86,6 +90,7 @@ export interface DevDeleteAllSuccess {
   deletedCounts: Record<string, number>;
   totalRowsDeleted: number;
   deletedSelf: boolean;
+  queuedStorageKeys: string[];
 }
 
 export interface DevDeleteAllError {
@@ -189,6 +194,12 @@ function getDependentCountsForUser(
       counts[table] = n;
       total += n;
     }
+  }
+
+  const identityCounts = getUserIdentityDependentCounts(db, userId);
+  for (const [table, count] of Object.entries(identityCounts)) {
+    counts[table] = count;
+    total += count;
   }
 
   return { counts, total };
@@ -395,9 +406,20 @@ export function deleteAllConfirmedTestAccounts(
       }
 
       const deletedCounts: Record<string, number> = {};
+      const queuedStorageKeysSet = new Set<string>();
       let totalRowsDeleted = 0;
+      const nowIso = new Date().toISOString();
 
       for (const target of targets) {
+        const identityCleanup = deleteUserIdentityDatabaseRecordsTx(db, target.id, nowIso);
+        for (const key of identityCleanup.storageKeys) {
+          queuedStorageKeysSet.add(key);
+        }
+        for (const [table, count] of Object.entries(identityCleanup.deletedCounts)) {
+          deletedCounts[table] = (deletedCounts[table] || 0) + count;
+        }
+        totalRowsDeleted += identityCleanup.totalRowsDeleted;
+
         runStmt(
           db,
           `DELETE FROM application_documents
@@ -454,7 +476,8 @@ export function deleteAllConfirmedTestAccounts(
         deletedAccounts: targets.map((t) => ({ id: t.id, email: t.email })),
         deletedCounts,
         totalRowsDeleted,
-        deletedSelf: targets.some((t) => t.id === caller.id)
+        deletedSelf: targets.some((t) => t.id === caller.id),
+        queuedStorageKeys: Array.from(queuedStorageKeysSet)
       };
     } catch (err) {
       db.run('ROLLBACK;');

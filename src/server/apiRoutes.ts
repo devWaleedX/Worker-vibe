@@ -66,6 +66,7 @@ import {
   type IdentityVerificationDeps
 } from './identityVerification.ts';
 import {
+  DEPENDENT_USER_TABLES,
   DEV_RESET_CONFIRMATION_PHRASE,
   DEV_RESET_CSRF_HEADER,
   DEV_RESET_CSRF_HEADER_VALUE,
@@ -76,6 +77,11 @@ import {
   verifyDevResetSecret,
   type DevResetCaller
 } from './devTestReset.ts';
+import {
+  deleteUserIdentityDatabaseRecordsTx,
+  drainPendingIdentityStorageDeletions,
+  getDefaultIdentityStorageDeletionAdapter
+} from './identityAccountCleanup.ts';
 import {
   companyRegisterSchema,
   loginSchema,
@@ -2196,16 +2202,34 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
           res.status(result.status).json({ code: result.code, error: result.error });
           return;
         }
+        const cleanupAdapter =
+          identityDeps?.storage ?? getDefaultIdentityStorageDeletionAdapter();
+        const storageCleanup = await drainPendingIdentityStorageDeletions(db, cleanupAdapter, {
+          extraKeys: result.queuedStorageKeys,
+          persistFn: persistDb,
+          now: identityDeps?.now
+        });
         if (result.deletedSelf) {
           res.clearCookie(COOKIE_NAME, { path: '/' });
           clearPendingVerificationCookie(res);
+          clearPendingPhoneVerificationCookie(res);
         }
         res.status(200).json({
           success: true,
           deletedAccounts: result.deletedAccounts,
           deletedCounts: result.deletedCounts,
           totalRowsDeleted: result.totalRowsDeleted,
-          deletedSelf: result.deletedSelf
+          deletedSelf: result.deletedSelf,
+          storageCleanupComplete: storageCleanup.complete,
+          deletedIdentityFiles: storageCleanup.deletedFiles,
+          failedStorageDeletions: storageCleanup.failedFiles,
+          pendingStorageDeletions: storageCleanup.pendingFiles,
+          ...(storageCleanup.complete
+            ? {}
+            : {
+                warning:
+                  'Account database records were deleted, but one or more encrypted identity files could not be removed yet. Cleanup remains queued for safe retry.'
+              })
         });
       } catch {
         res.status(500).json({ error: 'Unable to delete local test accounts right now.' });
@@ -3245,8 +3269,20 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
   router.use(
     '/applicant',
     requireAuth(['USER']),
-    requirePhoneVerifiedIfNewWorker,
-    requireRegistrationFeeAndOnboardingIfNewWorker
+    (req: AuthedRequest, res: Response, next: NextFunction) => {
+      if (req.method === 'DELETE' && (req.path === '/account' || req.path === '/account/')) {
+        next();
+        return;
+      }
+      requirePhoneVerifiedIfNewWorker(req, res, next);
+    },
+    (req: AuthedRequest, res: Response, next: NextFunction) => {
+      if (req.method === 'DELETE' && (req.path === '/account' || req.path === '/account/')) {
+        next();
+        return;
+      }
+      requireRegistrationFeeAndOnboardingIfNewWorker(req, res, next);
+    }
   );
 
   router.get('/applicant/overview', requireAuth(['USER']), async (req: AuthedRequest, res) => {
@@ -3948,16 +3984,123 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
     });
   });
 
-  router.delete('/applicant/account', requireAuth(['USER']), async (req: AuthedRequest, res) => {
-    const db = await getDb();
-    runStmt(db, `UPDATE users SET deleted_at = ? WHERE id = ?`, [
-      new Date().toISOString(),
-      req.user!.id
-    ]);
-    persistDb();
-    res.clearCookie(COOKIE_NAME, { path: '/' });
-    res.json({ deleted: true });
-  });
+  router.delete(
+    '/applicant/account',
+    requireSameOriginWhenPresent,
+    requireAuth(['USER']),
+    async (req: AuthedRequest, res) => {
+      try {
+        const db = await getDb();
+        const userId = req.user!.id;
+        const nowIso = (identityDeps?.now ? identityDeps.now() : new Date()).toISOString();
+
+        const txResult = runTransaction<
+          | { ok: true; queuedStorageKeys: string[]; totalRowsDeleted: number }
+          | { ok: false; status: 404 | 409; code: string; error: string }
+        >(db, () => {
+          db.run('PRAGMA foreign_keys = ON;');
+          const existingUser = queryOne<{ id: string }>(
+            db,
+            `SELECT id FROM users WHERE id = ? AND role = 'USER' AND deleted_at IS NULL`,
+            [userId]
+          );
+          if (!existingUser) {
+            return {
+              ok: false,
+              status: 404,
+              code: 'ACCOUNT_NOT_FOUND',
+              error: 'Account was not found or has already been deleted.'
+            };
+          }
+
+          const auditCount = Number(
+            queryOne<{ n: number }>(
+              db,
+              `SELECT COUNT(*) AS n FROM audit_logs WHERE actor_id = ?`,
+              [userId]
+            )?.n || 0
+          );
+          if (auditCount > 0) {
+            return {
+              ok: false,
+              status: 409,
+              code: 'ACCOUNT_REFERENCED_BY_AUDIT_LOGS',
+              error: 'This account is referenced by governance audit logs and cannot be permanently deleted automatically.'
+            };
+          }
+
+          let totalRowsDeleted = 0;
+          const identityCleanup = deleteUserIdentityDatabaseRecordsTx(db, userId, nowIso);
+          totalRowsDeleted += identityCleanup.totalRowsDeleted;
+
+          runStmt(
+            db,
+            `DELETE FROM application_documents
+             WHERE application_id IN (SELECT id FROM applications WHERE user_id = ?)`,
+            [userId]
+          );
+          totalRowsDeleted += db.getRowsModified();
+
+          for (const table of DEPENDENT_USER_TABLES) {
+            runStmt(db, `DELETE FROM "${table}" WHERE user_id = ?`, [userId]);
+            totalRowsDeleted += db.getRowsModified();
+          }
+
+          runStmt(db, `DELETE FROM users WHERE id = ? AND role = 'USER'`, [userId]);
+          if (db.getRowsModified() !== 1) {
+            return {
+              ok: false,
+              status: 404,
+              code: 'ACCOUNT_NOT_FOUND',
+              error: 'Account was not found or has already been deleted.'
+            };
+          }
+          totalRowsDeleted += 1;
+
+          return {
+            ok: true,
+            queuedStorageKeys: identityCleanup.storageKeys,
+            totalRowsDeleted
+          };
+        });
+
+        if (!txResult.ok) {
+          res.status(txResult.status).json({ code: txResult.code, error: txResult.error });
+          return;
+        }
+
+        persistDb();
+
+        const cleanupAdapter =
+          identityDeps?.storage ?? getDefaultIdentityStorageDeletionAdapter();
+        const storageCleanup = await drainPendingIdentityStorageDeletions(db, cleanupAdapter, {
+          extraKeys: txResult.queuedStorageKeys,
+          persistFn: persistDb,
+          now: identityDeps?.now
+        });
+
+        res.clearCookie(COOKIE_NAME, { path: '/' });
+        clearPendingVerificationCookie(res);
+        clearPendingPhoneVerificationCookie(res);
+        res.status(200).json({
+          deleted: true,
+          totalRowsDeleted: txResult.totalRowsDeleted,
+          storageCleanupComplete: storageCleanup.complete,
+          deletedIdentityFiles: storageCleanup.deletedFiles,
+          failedStorageDeletions: storageCleanup.failedFiles,
+          pendingStorageDeletions: storageCleanup.pendingFiles,
+          ...(storageCleanup.complete
+            ? {}
+            : {
+                warning:
+                  'Your account and database records were permanently deleted, but one or more encrypted identity files could not be removed yet. Cleanup remains queued for safe retry.'
+              })
+        });
+      } catch {
+        res.status(500).json({ error: 'Unable to delete account right now.' });
+      }
+    }
+  );
 
   // ============================================================================
   // 5. COMPANY DASHBOARD (STRICT TENANT ISOLATION)

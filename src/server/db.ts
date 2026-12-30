@@ -913,6 +913,20 @@ export function ensureIdentityVerificationSchema(db: Database): boolean {
     changed = true;
   }
 
+  if (!tables.has('pending_identity_storage_deletions')) {
+    db.run(`
+      CREATE TABLE pending_identity_storage_deletions (
+        storage_key TEXT PRIMARY KEY,
+        attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+        last_error_code TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+    tables.add('pending_identity_storage_deletions');
+    changed = true;
+  }
+
   const indexes = getSchemaObjectNames(db, 'index');
   const ensureIndex = (name: string, sql: string) => {
     if (!indexes.has(name)) {

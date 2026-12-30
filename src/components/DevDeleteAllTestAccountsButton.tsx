@@ -42,6 +42,11 @@ interface DevDeleteAllResponse {
   deletedCounts: Record<string, number>;
   totalRowsDeleted: number;
   deletedSelf: boolean;
+  storageCleanupComplete?: boolean;
+  deletedIdentityFiles?: number;
+  failedStorageDeletions?: number;
+  pendingStorageDeletions?: number;
+  warning?: string;
 }
 
 const DEV_CSRF_HEADER_VALUE = 'WorkerVibes-DevTestReset';
@@ -135,10 +140,18 @@ export function DevDeleteAllTestAccountsButton() {
       });
 
       const deletedCount = res.deletedAccounts.length;
-      showToast(
-        `Deleted ${deletedCount} testing account${deletedCount === 1 ? '' : 's'} (${res.totalRowsDeleted} total rows).`,
-        'success'
-      );
+      if (res.storageCleanupComplete === false) {
+        showToast(
+          res.warning ||
+            `Deleted ${deletedCount} testing account${deletedCount === 1 ? '' : 's'}, but ${res.pendingStorageDeletions ?? 1} identity file(s) remain queued for cleanup retry.`,
+          'error'
+        );
+      } else {
+        showToast(
+          `Deleted ${deletedCount} testing account${deletedCount === 1 ? '' : 's'} (${res.totalRowsDeleted} total rows).`,
+          'success'
+        );
+      }
 
       setOpen(false);
       resetModalState();

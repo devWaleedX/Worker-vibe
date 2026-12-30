@@ -1236,6 +1236,70 @@ export function createLocalEncryptedIdentityStorage(
   return new LocalEncryptedIdentityStorage(options);
 }
 
+export interface IdentityStorageDeletionAdapter {
+  deleteObject(storageKey: string): Promise<{ deleted: boolean }>;
+}
+
+/**
+ * Safely deletes an encrypted local identity object using the same root confinement,
+ * key validation, and symlink checks as LocalEncryptedIdentityStorage, without needing
+ * the encryption key to unlink an already-stored file during account deletion.
+ */
+export function deleteLocalIdentityObject(
+  storageKey: string,
+  options: Pick<LocalEncryptedIdentityStorageOptions, 'baseDir' | 'workspaceRoot' | 'env'> = {}
+): { deleted: boolean } {
+  const env = options.env ?? process.env;
+  const workspaceRoot = options.workspaceRoot ?? process.cwd();
+  const rawDir = options.baseDir ?? resolveDefaultIdentityStorageDir(workspaceRoot, env);
+  const baseDir = assertPrivateStorageDir(rawDir, workspaceRoot);
+
+  assertValidStorageKey(storageKey);
+  const shard = storageKey.slice(4, 6);
+  const filePath = path.resolve(baseDir, shard, `${storageKey}.enc`);
+  if (!filePath.startsWith(baseDir + path.sep)) {
+    throw new IdentityStorageError(
+      'INVALID_STORAGE_KEY',
+      'Resolved identity storage path escapes the private root.'
+    );
+  }
+
+  const canonicalRoot = resolveCanonicalPath(baseDir);
+  try {
+    if (!fs.existsSync(filePath)) {
+      return { deleted: false };
+    }
+    const stat = fs.lstatSync(filePath);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new IdentityStorageError(
+        'INVALID_STORAGE_KEY',
+        'Symlink or non-regular file rejected in identity storage.'
+      );
+    }
+    const realFile = fs.realpathSync(filePath);
+    if (!realFile.startsWith(canonicalRoot + path.sep)) {
+      throw new IdentityStorageError(
+        'INVALID_STORAGE_KEY',
+        'Identity storage file escapes the private root.'
+      );
+    }
+    fs.unlinkSync(filePath);
+    return { deleted: true };
+  } catch (err: unknown) {
+    if (err instanceof IdentityStorageError) {
+      throw err;
+    }
+    const errno = (err as NodeJS.ErrnoException)?.code;
+    if (errno === 'ENOENT') {
+      return { deleted: false };
+    }
+    throw new IdentityStorageError(
+      'STORAGE_IO_ERROR',
+      'Failed to delete identity document.'
+    );
+  }
+}
+
 // =============================================================================
 // Database metadata helpers (existing `identity_documents` table — no blob data)
 // =============================================================================

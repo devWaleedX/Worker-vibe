@@ -47,9 +47,15 @@ import {
 import { compareDocumentSides } from './ocr/documentSideComparator.ts';
 import { isPermanentExpiryAllowed } from './ocr/documentProfiles.ts';
 import { normalizeUnicodeDigits } from './ocr/multilingualNormalizer.ts';
+import {
+  parseSanitizedOcrDiagnostics,
+  sanitizeDocumentDiagnostics,
+  serializeSanitizedOcrDiagnostics
+} from './ocr/diagnostics.ts';
 import type {
   GlobalOcrExtractRequest,
   NormalizedIdentityOcrResult,
+  OcrDocumentDiagnostics,
   OcrMrzFormat,
   OcrSideExtractionResult
 } from './ocr/types.ts';
@@ -147,10 +153,26 @@ export type LocalOcrResult =
       engine: string;
       provenance?: NormalizedIdentityOcrResult['provenance'];
       sides?: LocalOcrSides;
+      diagnostics?: OcrDocumentDiagnostics;
     }
-  | { status: 'UNREADABLE'; reason: string; sides?: LocalOcrSides }
-  | { status: 'UNAVAILABLE'; reason: string; sides?: LocalOcrSides }
-  | { status: 'FAILED'; reason: string; sides?: LocalOcrSides };
+  | {
+      status: 'UNREADABLE';
+      reason: string;
+      sides?: LocalOcrSides;
+      diagnostics?: OcrDocumentDiagnostics;
+    }
+  | {
+      status: 'UNAVAILABLE';
+      reason: string;
+      sides?: LocalOcrSides;
+      diagnostics?: OcrDocumentDiagnostics;
+    }
+  | {
+      status: 'FAILED';
+      reason: string;
+      sides?: LocalOcrSides;
+      diagnostics?: OcrDocumentDiagnostics;
+    };
 
 /**
  * Pluggable local/free OCR contract. No remote network calls are made by default.
@@ -281,8 +303,8 @@ export interface IdentityDocumentRequirementView {
 export interface IdentityResubmissionInfo {
   canResubmit: boolean;
   resubmissionCount: number;
-  maxResubmissions: number;
-  remainingAttempts: number;
+  maxResubmissions: number | null;
+  remainingAttempts: number | null;
 }
 
 export interface IdentityStatusPayload {
@@ -634,7 +656,7 @@ interface IdentityVerificationDbRow {
   document_number_hash: string;
   document_number_last4: string;
   resubmission_count: number;
-  max_resubmissions: number;
+  max_resubmissions: number | null;
   review_reason: string | null;
   reviewed_by: string | null;
   reviewed_at: string | null;
@@ -689,7 +711,7 @@ function mapVerificationPublic(row: IdentityVerificationDbRow): IdentityVerifica
     documentCountry: row.document_country,
     documentNumberLast4: row.document_number_last4,
     resubmissionCount: Number(row.resubmission_count),
-    maxResubmissions: Number(row.max_resubmissions),
+    maxResubmissions: IDENTITY_MAX_RESUBMISSIONS,
     reviewReason: row.review_reason ?? null,
     reviewedBy: row.reviewed_by ?? null,
     reviewedAt: row.reviewed_at ?? null,
@@ -787,13 +809,13 @@ export type IdentityApiResult<T> =
 function buildResubmissionInfo(
   status: IdentityVerificationStatus,
   resubmissionCount: number,
-  maxResubmissions: number = IDENTITY_MAX_RESUBMISSIONS
+  _maxResubmissions: number | null = IDENTITY_MAX_RESUBMISSIONS
 ): IdentityResubmissionInfo {
   return {
-    canResubmit: canResubmitIdentityVerification(status, resubmissionCount, maxResubmissions),
+    canResubmit: canResubmitIdentityVerification(status, resubmissionCount, null),
     resubmissionCount,
-    maxResubmissions,
-    remainingAttempts: Math.max(0, maxResubmissions - resubmissionCount)
+    maxResubmissions: null,
+    remainingAttempts: null
   };
 }
 
@@ -855,7 +877,6 @@ function resolveSingleLegacyPendingReviewTx(
   }
 
   const resubCount = Number(verifRow.resubmission_count);
-  const maxResub = Number(verifRow.max_resubmissions);
 
   const latestHist = queryOne<{ submission_number: number }>(
     db,
@@ -914,15 +935,11 @@ function resolveSingleLegacyPendingReviewTx(
   const evaluated = evaluateIdentityDecision({
     checks: sanitizedChecks,
     nextResubmissionCount: resubCount,
-    maxResubmissions: maxResub
+    maxResubmissions: null
   });
 
   const nextStatus: 'RESUBMISSION_REQUIRED' | 'REJECTED' =
-    evaluated.decision === 'APPROVED'
-      ? resubCount >= maxResub
-        ? 'REJECTED'
-        : 'RESUBMISSION_REQUIRED'
-      : evaluated.decision;
+    evaluated.decision === 'APPROVED' ? 'RESUBMISSION_REQUIRED' : evaluated.decision;
 
   const nextReason =
     evaluated.decision === 'APPROVED'
@@ -1096,7 +1113,6 @@ export function getWorkerIdentityStatus(
     ? verifRow.status
     : elig.user.identity_verification_status;
   const resubCount = verifRow ? Number(verifRow.resubmission_count) : 0;
-  const maxResub = verifRow ? Number(verifRow.max_resubmissions) : IDENTITY_MAX_RESUBMISSIONS;
 
   const publicVerification = verifRow ? mapVerificationPublic(verifRow) : null;
   if (publicVerification) {
@@ -1114,7 +1130,7 @@ export function getWorkerIdentityStatus(
       documents: docs,
       history,
       latestChecks,
-      resubmission: buildResubmissionInfo(effectiveStatus, resubCount, maxResub),
+      resubmission: buildResubmissionInfo(effectiveStatus, resubCount),
       requiredDocuments: getRequiredDocumentCategories(verifRow?.document_type),
       deadline: buildOnboardingDeadlineInfo({
         registrationFeeStatus: elig.user.registration_fee_status,
@@ -1128,6 +1144,61 @@ export function getWorkerIdentityStatus(
       ...(elig.devTestingAccess ? { devTestingAccess: true } : {})
     }
   };
+}
+
+export interface WorkerOcrDiagnosticsEntry {
+  submissionNumber: number;
+  createdAt: string;
+  diagnostics: OcrDocumentDiagnostics;
+}
+
+export function getWorkerIdentityOcrDiagnostics(
+  db: Database,
+  userId: string,
+  deps?: IdentityVerificationDeps
+): IdentityApiResult<{
+  entries: WorkerOcrDiagnosticsEntry[];
+}> {
+  const elig = checkIdentityVerificationEligibility(db, userId, deps);
+  if (!elig.ok) {
+    return { ok: false, status: elig.status, code: elig.code, error: elig.error };
+  }
+
+  const verifRow = queryOne<IdentityVerificationDbRow>(
+    db,
+    `SELECT * FROM identity_verifications WHERE user_id = ?`,
+    [userId]
+  );
+  if (!verifRow) {
+    return { ok: true, status: 200, data: { entries: [] } };
+  }
+
+  const rows = queryAll<{
+    submission_number: number;
+    diagnostics_json: string;
+    created_at: string;
+  }>(
+    db,
+    `SELECT submission_number, diagnostics_json, created_at
+     FROM identity_verification_ocr_diagnostics
+     WHERE verification_id = ? AND user_id = ?
+     ORDER BY submission_number DESC`,
+    [verifRow.id, userId]
+  );
+
+  const entries: WorkerOcrDiagnosticsEntry[] = [];
+  for (const row of rows) {
+    const sanitized = parseSanitizedOcrDiagnostics(row.diagnostics_json);
+    if (sanitized) {
+      entries.push({
+        submissionNumber: Number(row.submission_number),
+        createdAt: row.created_at,
+        diagnostics: sanitized
+      });
+    }
+  }
+
+  return { ok: true, status: 200, data: { entries } };
 }
 
 export function getWorkerIdentityHistory(
@@ -1164,7 +1235,6 @@ export function getWorkerIdentityHistory(
 
   const status = verifRow ? verifRow.status : elig.user.identity_verification_status;
   const resubCount = verifRow ? Number(verifRow.resubmission_count) : 0;
-  const maxResub = verifRow ? Number(verifRow.max_resubmissions) : IDENTITY_MAX_RESUBMISSIONS;
 
   return {
     ok: true,
@@ -1172,7 +1242,7 @@ export function getWorkerIdentityHistory(
     data: {
       status,
       history,
-      resubmission: buildResubmissionInfo(status, resubCount, maxResub)
+      resubmission: buildResubmissionInfo(status, resubCount)
     }
   };
 }
@@ -1260,18 +1330,6 @@ export function upsertWorkerIdentityDraft(
       error: 'Your identity verification is currently under review and cannot be modified.'
     };
   }
-  if (
-    existing &&
-    (existing.status === 'REJECTED' || existing.status === 'RESUBMISSION_REQUIRED') &&
-    !canResubmitIdentityVerification(existing.status, Number(existing.resubmission_count), Number(existing.max_resubmissions))
-  ) {
-    return {
-      ok: false,
-      status: 409,
-      code: 'RESUBMISSION_LIMIT_REACHED',
-      error: 'You have reached the maximum number of identity verification resubmissions (5).'
-    };
-  }
 
   if (findDuplicateDocumentHash(db, userId, compatibleHashes)) {
     return {
@@ -1357,8 +1415,7 @@ export function upsertWorkerIdentityDraft(
         },
         resubmission: buildResubmissionInfo(
           saved.status,
-          Number(saved.resubmission_count),
-          Number(saved.max_resubmissions)
+          Number(saved.resubmission_count)
         )
       }
     };
@@ -1432,21 +1489,6 @@ export async function uploadWorkerIdentityDocument(params: {
       status: 409,
       code: 'IDENTITY_UNDER_REVIEW',
       error: 'Your identity verification is currently under review and documents cannot be changed.'
-    };
-  }
-  if (
-    (verifRow.status === 'REJECTED' || verifRow.status === 'RESUBMISSION_REQUIRED') &&
-    !canResubmitIdentityVerification(
-      verifRow.status,
-      Number(verifRow.resubmission_count),
-      Number(verifRow.max_resubmissions)
-    )
-  ) {
-    return {
-      ok: false,
-      status: 409,
-      code: 'RESUBMISSION_LIMIT_REACHED',
-      error: 'You have reached the maximum number of identity verification resubmissions (5).'
     };
   }
 
@@ -1762,6 +1804,29 @@ export async function runAutomatedIdentityChecks(params: {
   }>;
   deps?: IdentityVerificationDeps;
 }): Promise<IdentityCheckResult[]> {
+  const { checks } = await runAutomatedIdentityChecksWithDiagnostics(params);
+  return checks;
+}
+
+async function runAutomatedIdentityChecksWithDiagnostics(params: {
+  db: Database;
+  userId: string;
+  documentType: IdentityDocumentType;
+  legalFullName: string;
+  dateOfBirth: string;
+  documentCountry: string;
+  documentNumberHash: string;
+  documentNumberLast4: string;
+  compatibleDocumentHashes?: readonly string[];
+  hmacSecret?: string;
+  documents: Array<{
+    kind: IdentityDocumentKind;
+    mimeType: IdentityDocumentMimeType;
+    buffer: Buffer;
+    sha256Checksum?: string | null;
+  }>;
+  deps?: IdentityVerificationDeps;
+}): Promise<{ checks: IdentityCheckResult[]; ocrDiagnostics: OcrDocumentDiagnostics | null }> {
   const checks: IdentityCheckResult[] = [];
   const now = getNow(params.deps);
 
@@ -2301,28 +2366,30 @@ export async function runAutomatedIdentityChecks(params: {
     }
   );
 
-  return checks;
+  const ocrDiagnostics = ocrResult.diagnostics
+    ? sanitizeDocumentDiagnostics(ocrResult.diagnostics)
+    : null;
+
+  return { checks, ocrDiagnostics };
 }
 
 /**
  * Automatic Local Decision Engine (Option A):
  * - No PENDING_REVIEW outcome and no manual Admin review routing for new submissions.
  * - Any blocking FAIL, or any missing/FAIL/INCONCLUSIVE required local check:
- *   RESUBMISSION_REQUIRED (or REJECTED if the maximum of 5 resubmissions has been exhausted).
+ *   RESUBMISSION_REQUIRED (5-attempt automatic rejection cap temporarily removed).
  * - PROVIDER_NOT_CONFIGURED checks are preserved truthfully and ignored for approval gating.
  * - APPROVED only when every required local verification check confidently PASSes.
  */
 export function evaluateIdentityDecision(params: {
   checks: readonly IdentityCheckResult[];
   nextResubmissionCount: number;
-  maxResubmissions?: number;
+  maxResubmissions?: number | null;
 }): {
   decision: 'APPROVED' | 'RESUBMISSION_REQUIRED' | 'REJECTED';
   reason: string;
 } {
-  const maxResub = params.maxResubmissions ?? IDENTITY_MAX_RESUBMISSIONS;
-  const failureDecision: 'RESUBMISSION_REQUIRED' | 'REJECTED' =
-    params.nextResubmissionCount >= maxResub ? 'REJECTED' : 'RESUBMISSION_REQUIRED';
+  const failureDecision: 'RESUBMISSION_REQUIRED' = 'RESUBMISSION_REQUIRED';
 
   const blockingFails = params.checks.filter(
     (c) => c.severity === 'BLOCKING' && c.outcome === 'FAIL'
@@ -2458,16 +2525,6 @@ export async function submitWorkerIdentityVerification(params: {
 
   const isResubmission = existingHistoryCount > 0;
   const currentResubCount = existing ? Number(existing.resubmission_count) : 0;
-  const maxResub = existing ? Number(existing.max_resubmissions) : IDENTITY_MAX_RESUBMISSIONS;
-
-  if (isResubmission && currentResubCount >= maxResub) {
-    return {
-      ok: false,
-      status: 409,
-      code: 'RESUBMISSION_LIMIT_REACHED',
-      error: 'You have reached the maximum number of identity verification resubmissions (5).'
-    };
-  }
 
   let documentType: IdentityDocumentType;
   let legalFullName: string;
@@ -2696,7 +2753,7 @@ export async function submitWorkerIdentityVerification(params: {
   const nextResubmissionCount = isResubmission ? currentResubCount + 1 : 0;
   const submissionNumber = isResubmission ? nextResubmissionCount : 0;
 
-  const checks = await runAutomatedIdentityChecks({
+  const { checks, ocrDiagnostics } = await runAutomatedIdentityChecksWithDiagnostics({
     db: params.db,
     userId: params.userId,
     documentType,
@@ -2714,7 +2771,7 @@ export async function submitWorkerIdentityVerification(params: {
   const { decision, reason } = evaluateIdentityDecision({
     checks,
     nextResubmissionCount,
-    maxResubmissions: maxResub
+    maxResubmissions: null
   });
 
   // Track newly written encrypted objects so we can delete ALL of them if DB commit fails
@@ -2779,7 +2836,7 @@ export async function submitWorkerIdentityVerification(params: {
             documentNumberHash,
             documentNumberLast4,
             nextResubmissionCount,
-            maxResub,
+            IDENTITY_MAX_RESUBMISSIONS,
             reason,
             nowIso,
             nowIso,
@@ -2928,6 +2985,27 @@ export async function submitWorkerIdentityVerification(params: {
         );
       }
 
+      // Persist strictly sanitized, non-PII OCR diagnostics (owner-scoped)
+      const sanitizedDiagJson = ocrDiagnostics
+        ? serializeSanitizedOcrDiagnostics(ocrDiagnostics)
+        : null;
+      if (sanitizedDiagJson) {
+        runStmt(
+          params.db,
+          `INSERT OR REPLACE INTO identity_verification_ocr_diagnostics (
+            id, verification_id, user_id, submission_number, diagnostics_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?)`,
+          [
+            `idocr_${crypto.randomBytes(12).toString('hex')}`,
+            verificationId,
+            params.userId,
+            submissionNumber,
+            sanitizedDiagJson,
+            nowIso
+          ]
+        );
+      }
+
       // Keep users.identity_verification_status in sync (DB trigger protects APPROVED)
       runStmt(
         params.db,
@@ -2972,8 +3050,7 @@ export async function submitWorkerIdentityVerification(params: {
         checks,
         resubmission: buildResubmissionInfo(
           committed.verification.status,
-          Number(committed.verification.resubmission_count),
-          Number(committed.verification.max_resubmissions)
+          Number(committed.verification.resubmission_count)
         ),
         paidProviders: getInactivePaidProviderStatuses()
       }

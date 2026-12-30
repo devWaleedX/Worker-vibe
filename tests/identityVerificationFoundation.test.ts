@@ -49,7 +49,7 @@ function sha256Hex(value: string): string {
 async function runTests() {
   try {
     // 1. Shared constants, types, and pure helper invariants
-    assert.equal(IDENTITY_MAX_RESUBMISSIONS, 5);
+    assert.equal(IDENTITY_MAX_RESUBMISSIONS, null);
     assert.equal(ONBOARDING_DEADLINE_DAYS, 30);
     assert.equal(ONBOARDING_DEADLINE_MS, 30 * 24 * 60 * 60 * 1000);
 
@@ -57,18 +57,15 @@ async function runTests() {
     assert.equal(requiresDocumentBackImage('DRIVERS_LICENSE'), true);
     assert.equal(requiresDocumentBackImage('PASSPORT'), false);
 
-    // Resubmission helper rules: APPROVED can never be resubmitted; cap is 5
+    // Resubmission helper rules: APPROVED can never be resubmitted; no upper attempt cap
     assert.equal(canResubmitIdentityVerification('APPROVED', 0), false);
     assert.equal(canResubmitIdentityVerification('APPROVED', 2), false);
     assert.equal(canResubmitIdentityVerification('NOT_STARTED', 0), false);
     assert.equal(canResubmitIdentityVerification('PENDING_REVIEW', 0), false);
-    for (let count = 0; count < IDENTITY_MAX_RESUBMISSIONS; count++) {
+    for (let count = 0; count <= 10; count++) {
       assert.equal(canResubmitIdentityVerification('REJECTED', count), true);
       assert.equal(canResubmitIdentityVerification('RESUBMISSION_REQUIRED', count), true);
     }
-    assert.equal(canResubmitIdentityVerification('REJECTED', 5), false);
-    assert.equal(canResubmitIdentityVerification('RESUBMISSION_REQUIRED', 5), false);
-    assert.equal(canResubmitIdentityVerification('REJECTED', 6), false);
     assert.equal(canResubmitIdentityVerification('REJECTED', -1), false);
 
     // 30-day deadline calculation & DEMO safety
@@ -610,14 +607,14 @@ async function runTests() {
       'Duplicate storage_key must be rejected'
     );
 
-    // Resubmission history (0 = initial + 1..5 resubmissions)
-    for (let num = 0; num <= 5; num++) {
+    // Resubmission history (0 = initial + 1..7 resubmissions allowed; count must remain monotonic)
+    for (let num = 0; num <= 7; num++) {
       db.run(
         `INSERT INTO identity_verification_history (
           id, verification_id, user_id, submission_number, document_type,
           document_number_last4, status, submitted_at, created_at
         ) VALUES (?, 'iv-main', 'id-worker-paid', ?, 'NATIONAL_ID', '5671', ?, ?, ?)`,
-        [`hist-${num}`, num, num === 5 ? 'APPROVED' : 'RESUBMISSION_REQUIRED', now, now]
+        [`hist-${num}`, num, num === 7 ? 'APPROVED' : 'RESUBMISSION_REQUIRED', now, now]
       );
       if (num > 0) {
         db.run(
@@ -627,17 +624,17 @@ async function runTests() {
       }
     }
 
-    assertThrowsDb(
-      () =>
-        db.run(
-          `UPDATE identity_verifications SET resubmission_count = 6 WHERE id = 'iv-main'`
-        ),
-      'resubmission_count > 5 must be rejected'
+    assert.equal(
+      dbMod.queryOne<{ resubmission_count: number }>(
+        db,
+        `SELECT resubmission_count FROM identity_verifications WHERE id = 'iv-main'`
+      )?.resubmission_count,
+      7
     );
     assertThrowsDb(
       () =>
         db.run(
-          `UPDATE identity_verifications SET resubmission_count = 4 WHERE id = 'iv-main'`
+          `UPDATE identity_verifications SET resubmission_count = 6 WHERE id = 'iv-main'`
         ),
       'Decrementing resubmission_count must be rejected'
     );
@@ -658,10 +655,10 @@ async function runTests() {
           `INSERT INTO identity_verification_history (
             id, verification_id, user_id, submission_number, document_type,
             document_number_last4, status, submitted_at, created_at
-          ) VALUES ('hist-6', 'iv-main', 'id-worker-paid', 6, 'NATIONAL_ID', '5671', 'PENDING_REVIEW', ?, ?)`,
+          ) VALUES ('hist-neg', 'iv-main', 'id-worker-paid', -1, 'NATIONAL_ID', '5671', 'RESUBMISSION_REQUIRED', ?, ?)`,
           [now, now]
         ),
-      'submission_number = 6 must be rejected'
+      'Negative submission_number must be rejected'
     );
 
     // Approve identity_verifications + users, then confirm APPROVED is preserved even after deadline expiration
@@ -1028,6 +1025,186 @@ async function runTests() {
     );
 
     preCorrectionDb.close();
+
+    // 10. Safe migration of legacy 5-attempt-cap tables & trigger without losing child rows
+    const legacyCapDb = new SQL.Database();
+    legacyCapDb.run('PRAGMA foreign_keys = ON');
+    legacyCapDb.run(`
+      CREATE TABLE users (
+        id TEXT PRIMARY KEY,
+        email TEXT UNIQUE NOT NULL,
+        password_hash TEXT NOT NULL,
+        full_name TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'USER',
+        country TEXT NOT NULL DEFAULT 'Global',
+        email_verified INTEGER NOT NULL DEFAULT 0,
+        phone_verified INTEGER NOT NULL DEFAULT 0,
+        is_legacy_account INTEGER NOT NULL DEFAULT 0,
+        onboarding_status TEXT NOT NULL DEFAULT 'EMAIL_VERIFICATION_PENDING',
+        registration_fee_status TEXT NOT NULL DEFAULT 'UNPAID',
+        registration_fee_mode TEXT NOT NULL DEFAULT 'NONE',
+        registration_fee_amount_cents INTEGER NOT NULL DEFAULT 100,
+        registration_fee_currency TEXT NOT NULL DEFAULT 'USD',
+        registration_fee_updated_at TEXT,
+        identity_verification_status TEXT NOT NULL DEFAULT 'NOT_STARTED',
+        registration_fee_paid_at TEXT,
+        onboarding_deadline_at TEXT,
+        onboarding_completed_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO users (id, email, password_hash, full_name, role, created_at, updated_at)
+      VALUES ('u-cap', 'u-cap@example.com', 'hash', 'Cap Worker', 'USER', '${now}', '${now}');
+
+      CREATE TABLE identity_verifications (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+        status TEXT NOT NULL DEFAULT 'NOT_STARTED'
+          CHECK (status IN ('NOT_STARTED', 'PENDING_REVIEW', 'APPROVED', 'REJECTED', 'RESUBMISSION_REQUIRED')),
+        document_type TEXT NOT NULL CHECK (document_type IN ('NATIONAL_ID', 'PASSPORT', 'DRIVERS_LICENSE')),
+        legal_full_name TEXT NOT NULL CHECK (length(trim(legal_full_name)) >= 2),
+        date_of_birth TEXT NOT NULL CHECK (date_of_birth GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+        document_country TEXT NOT NULL CHECK (length(trim(document_country)) >= 2),
+        document_number_hash TEXT NOT NULL CHECK (length(document_number_hash) = 64 AND document_number_hash NOT GLOB '*[^0-9a-fA-F]*'),
+        document_number_last4 TEXT NOT NULL CHECK (length(document_number_last4) BETWEEN 1 AND 4),
+        resubmission_count INTEGER NOT NULL DEFAULT 0 CHECK (resubmission_count >= 0 AND resubmission_count <= 5),
+        max_resubmissions INTEGER NOT NULL DEFAULT 5 CHECK (max_resubmissions = 5),
+        review_reason TEXT,
+        reviewed_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+        reviewed_at TEXT,
+        submitted_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE identity_documents (
+        id TEXT PRIMARY KEY,
+        verification_id TEXT NOT NULL REFERENCES identity_verifications(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('DOCUMENT_FRONT', 'DOCUMENT_BACK', 'DOCUMENT_DATA_PAGE', 'SELFIE')),
+        storage_key TEXT NOT NULL UNIQUE CHECK (length(trim(storage_key)) >= 16),
+        mime_type TEXT NOT NULL CHECK (mime_type IN ('image/jpeg', 'image/png', 'image/webp')),
+        byte_size INTEGER NOT NULL CHECK (byte_size > 0),
+        sha256_checksum TEXT NOT NULL CHECK (length(sha256_checksum) = 64 AND sha256_checksum NOT GLOB '*[^0-9a-fA-F]*'),
+        encrypted INTEGER NOT NULL DEFAULT 0 CHECK (encrypted IN (0, 1)),
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE identity_verification_history (
+        id TEXT PRIMARY KEY,
+        verification_id TEXT NOT NULL REFERENCES identity_verifications(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        submission_number INTEGER NOT NULL CHECK (submission_number >= 0 AND submission_number <= 5),
+        document_type TEXT NOT NULL CHECK (document_type IN ('NATIONAL_ID', 'PASSPORT', 'DRIVERS_LICENSE')),
+        document_number_last4 TEXT NOT NULL CHECK (length(document_number_last4) BETWEEN 1 AND 4),
+        status TEXT NOT NULL CHECK (status IN ('NOT_STARTED', 'PENDING_REVIEW', 'APPROVED', 'REJECTED', 'RESUBMISSION_REQUIRED')),
+        review_reason TEXT,
+        reviewed_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+        reviewed_at TEXT,
+        submitted_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE (verification_id, submission_number)
+      );
+      CREATE TABLE identity_verification_checks (
+        id TEXT PRIMARY KEY,
+        verification_id TEXT NOT NULL REFERENCES identity_verifications(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        submission_number INTEGER NOT NULL CHECK (submission_number >= 0 AND submission_number <= 5),
+        check_name TEXT NOT NULL,
+        outcome TEXT NOT NULL CHECK (outcome IN ('PASS', 'FAIL', 'INCONCLUSIVE', 'PROVIDER_NOT_CONFIGURED')),
+        severity TEXT NOT NULL CHECK (severity IN ('BLOCKING', 'ADVISORY')),
+        reason TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE identity_verification_ocr_diagnostics (
+        id TEXT PRIMARY KEY,
+        verification_id TEXT NOT NULL REFERENCES identity_verifications(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        submission_number INTEGER NOT NULL CHECK (submission_number >= 0 AND submission_number <= 5),
+        diagnostics_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE (verification_id, submission_number)
+      );
+      CREATE TRIGGER trg_identity_verif_resubmission_limit
+      BEFORE UPDATE OF resubmission_count ON identity_verifications
+      FOR EACH ROW
+      WHEN NEW.resubmission_count < OLD.resubmission_count
+        OR NEW.resubmission_count > NEW.max_resubmissions
+      BEGIN
+        SELECT RAISE(ABORT, 'Invalid identity resubmission count transition');
+      END;
+    `);
+    legacyCapDb.run(
+      `INSERT INTO identity_verifications (
+        id, user_id, status, document_type, legal_full_name, date_of_birth,
+        document_country, document_number_hash, document_number_last4,
+        resubmission_count, max_resubmissions, created_at, updated_at
+      ) VALUES ('iv-cap', 'u-cap', 'RESUBMISSION_REQUIRED', 'NATIONAL_ID', 'Cap Worker', '1993-02-14', 'PK', ?, '9876', 5, 5, ?, ?)`,
+      [hmacHex(hashSecret, 'u-cap-cnic'), now, now]
+    );
+    legacyCapDb.run(
+      `INSERT INTO identity_documents (
+        id, verification_id, user_id, kind, storage_key, mime_type,
+        byte_size, sha256_checksum, encrypted, created_at
+      ) VALUES ('doc-cap-1', 'iv-cap', 'u-cap', 'DOCUMENT_FRONT', 'identity/u-cap/front-0123456789ab', 'image/jpeg', 12345, ?, 1, ?)`,
+      [sha256Hex('doc-cap-1'), now]
+    );
+    legacyCapDb.run(
+      `INSERT INTO identity_verification_history (
+        id, verification_id, user_id, submission_number, document_type,
+        document_number_last4, status, submitted_at, created_at
+      ) VALUES ('hist-cap-5', 'iv-cap', 'u-cap', 5, 'NATIONAL_ID', '9876', 'RESUBMISSION_REQUIRED', ?, ?)`,
+      [now, now]
+    );
+    legacyCapDb.run(
+      `INSERT INTO identity_verification_checks (
+        id, verification_id, user_id, submission_number, check_name, outcome, severity, reason, created_at
+      ) VALUES ('chk-cap-5', 'iv-cap', 'u-cap', 5, 'LOCAL_OCR_EXTRACTION', 'INCONCLUSIVE', 'ADVISORY', 'test', ?)`,
+      [now]
+    );
+    legacyCapDb.run(
+      `INSERT INTO identity_verification_ocr_diagnostics (
+        id, verification_id, user_id, submission_number, diagnostics_json, created_at
+      ) VALUES ('diag-cap-5', 'iv-cap', 'u-cap', 5, '{}', ?)`,
+      [now]
+    );
+
+    assert.equal(dbMod.ensureIdentityVerificationSchema(legacyCapDb), true);
+    assert.equal(dbMod.ensureIdentityVerificationSchema(legacyCapDb), false, 'Second migration pass must be idempotent');
+
+    // All existing child rows preserved after rebuilding parent and child tables
+    assert.equal(dbMod.queryOne<{ c: number }>(legacyCapDb, `SELECT COUNT(*) AS c FROM identity_documents`)?.c, 1);
+    assert.equal(dbMod.queryOne<{ c: number }>(legacyCapDb, `SELECT COUNT(*) AS c FROM identity_verification_history`)?.c, 1);
+    assert.equal(dbMod.queryOne<{ c: number }>(legacyCapDb, `SELECT COUNT(*) AS c FROM identity_verification_checks`)?.c, 1);
+    assert.equal(dbMod.queryOne<{ c: number }>(legacyCapDb, `SELECT COUNT(*) AS c FROM identity_verification_ocr_diagnostics`)?.c, 1);
+
+    // Count > 5 and submission_number > 5 now succeed on migrated DB
+    legacyCapDb.run(`UPDATE identity_verifications SET resubmission_count = 6 WHERE id = 'iv-cap'`);
+    legacyCapDb.run(
+      `INSERT INTO identity_verification_history (
+        id, verification_id, user_id, submission_number, document_type,
+        document_number_last4, status, submitted_at, created_at
+      ) VALUES ('hist-cap-6', 'iv-cap', 'u-cap', 6, 'NATIONAL_ID', '9876', 'RESUBMISSION_REQUIRED', ?, ?)`,
+      [now, now]
+    );
+    legacyCapDb.run(
+      `INSERT INTO identity_verification_checks (
+        id, verification_id, user_id, submission_number, check_name, outcome, severity, reason, created_at
+      ) VALUES ('chk-cap-6', 'iv-cap', 'u-cap', 6, 'LOCAL_OCR_EXTRACTION', 'INCONCLUSIVE', 'ADVISORY', 'test', ?)`,
+      [now]
+    );
+    legacyCapDb.run(
+      `INSERT INTO identity_verification_ocr_diagnostics (
+        id, verification_id, user_id, submission_number, diagnostics_json, created_at
+      ) VALUES ('diag-cap-6', 'iv-cap', 'u-cap', 6, '{}', ?)`,
+      [now]
+    );
+
+    // Decrementing remains blocked by updated trigger
+    assertThrowsDb(
+      () => legacyCapDb.run(`UPDATE identity_verifications SET resubmission_count = 5 WHERE id = 'iv-cap'`),
+      'Migrated DB must still reject decrementing resubmission_count'
+    );
+    legacyCapDb.close();
+
     console.log('PASS: identityVerificationFoundation tests');
   } finally {
     process.chdir(origCwd);

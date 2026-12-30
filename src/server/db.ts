@@ -563,8 +563,8 @@ export function ensureRegistrationFeeSchema(db: Database): boolean {
  * - identity_verifications (unique per Worker, keyed HMAC hash only — never plaintext IDs)
  * - identity_documents (metadata only — never raw image binaries in SQLite)
  * - identity_document_registry (retained after account deletion for duplicate prevention)
- * - identity_verification_history (initial submission + up to 5 resubmissions)
- * - Triggers protecting APPROVED status, resubmission cap, retention on delete,
+ * - identity_verification_history (initial submission + monotonic resubmissions; 5-attempt cap removed)
+ * - Triggers protecting APPROVED status, monotonic resubmission count, retention on delete,
  *   and ensuring DEMO_COMPLETED never starts the 30-day real-payment deadline.
  */
 function hasIdentityDocumentDataPageCheck(db: Database): boolean {
@@ -574,6 +574,64 @@ function hasIdentityDocumentDataPageCheck(db: Database): boolean {
   );
   if (!row?.sql) return false;
   return /CHECK\s*\(\s*kind\s+IN\s*\([^)]*'DOCUMENT_DATA_PAGE'[^)]*\)\s*\)/i.test(row.sql);
+}
+
+function tableSqlHasLegacyResubmissionCap(db: Database, tableName: string): boolean {
+  const row = queryOne<{ sql: string | null }>(
+    db,
+    `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`,
+    [tableName]
+  );
+  if (!row?.sql) return false;
+  return (
+    /resubmission_count\s*<=\s*5/i.test(row.sql) ||
+    /submission_number\s*<=\s*5/i.test(row.sql) ||
+    /max_resubmissions\s*=\s*5/i.test(row.sql)
+  );
+}
+
+function triggerSqlHasLegacyResubmissionCap(db: Database, triggerName: string): boolean {
+  const row = queryOne<{ sql: string | null }>(
+    db,
+    `SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?`,
+    [triggerName]
+  );
+  if (!row?.sql) return false;
+  return /max_resubmissions/i.test(row.sql) || /NEW\.resubmission_count\s*>/i.test(row.sql);
+}
+
+function rebuildTableAtomic(
+  db: Database,
+  params: {
+    tableName: string;
+    createTempSql: string;
+    columns: readonly string[];
+  }
+): void {
+  const tempName = `${params.tableName}_new`;
+  const colList = params.columns.join(', ');
+  // Temporarily disable foreign keys so rebuilding a parent table never fires ON DELETE CASCADE.
+  db.run('PRAGMA foreign_keys = OFF');
+  try {
+    db.run('BEGIN TRANSACTION');
+    try {
+      db.run(`DROP TABLE IF EXISTS ${tempName}`);
+      db.run(params.createTempSql);
+      db.run(`INSERT INTO ${tempName} (${colList}) SELECT ${colList} FROM ${params.tableName}`);
+      db.run(`DROP TABLE ${params.tableName}`);
+      db.run(`ALTER TABLE ${tempName} RENAME TO ${params.tableName}`);
+      db.run('COMMIT');
+    } catch (err) {
+      try {
+        db.run('ROLLBACK');
+      } catch {
+        // Transaction may already be rolled back
+      }
+      throw err;
+    }
+  } finally {
+    db.run('PRAGMA foreign_keys = ON');
+  }
 }
 
 export function ensureIdentityVerificationSchema(db: Database): boolean {
@@ -604,9 +662,8 @@ export function ensureIdentityVerificationSchema(db: Database): boolean {
   addUserCol('onboarding_deadline_at', 'TEXT');
   addUserCol('onboarding_completed_at', 'TEXT');
 
-  if (!tables.has('identity_verifications')) {
-    db.run(`
-      CREATE TABLE identity_verifications (
+  const identityVerificationsCreateBody = (tableName: string) => `
+      CREATE TABLE ${tableName} (
         id TEXT PRIMARY KEY,
         user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
         status TEXT NOT NULL DEFAULT 'NOT_STARTED'
@@ -622,9 +679,9 @@ export function ensureIdentityVerificationSchema(db: Database): boolean {
         document_number_last4 TEXT NOT NULL
           CHECK (length(document_number_last4) BETWEEN 1 AND 4),
         resubmission_count INTEGER NOT NULL DEFAULT 0
-          CHECK (resubmission_count >= 0 AND resubmission_count <= 5),
-        max_resubmissions INTEGER NOT NULL DEFAULT 5
-          CHECK (max_resubmissions = 5),
+          CHECK (resubmission_count >= 0),
+        max_resubmissions INTEGER DEFAULT NULL
+          CHECK (max_resubmissions IS NULL OR max_resubmissions >= 0),
         review_reason TEXT,
         reviewed_by TEXT REFERENCES users(id) ON DELETE SET NULL,
         reviewed_at TEXT,
@@ -632,7 +689,35 @@ export function ensureIdentityVerificationSchema(db: Database): boolean {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
-    `);
+    `;
+
+  if (!tables.has('identity_verifications')) {
+    db.run(identityVerificationsCreateBody('identity_verifications'));
+    changed = true;
+  } else if (tableSqlHasLegacyResubmissionCap(db, 'identity_verifications')) {
+    rebuildTableAtomic(db, {
+      tableName: 'identity_verifications',
+      createTempSql: identityVerificationsCreateBody('identity_verifications_new'),
+      columns: [
+        'id',
+        'user_id',
+        'status',
+        'document_type',
+        'legal_full_name',
+        'date_of_birth',
+        'document_country',
+        'document_number_hash',
+        'document_number_last4',
+        'resubmission_count',
+        'max_resubmissions',
+        'review_reason',
+        'reviewed_by',
+        'reviewed_at',
+        'submitted_at',
+        'created_at',
+        'updated_at'
+      ]
+    });
     changed = true;
   }
 
@@ -716,13 +801,12 @@ export function ensureIdentityVerificationSchema(db: Database): boolean {
     changed = true;
   }
 
-  if (!tables.has('identity_verification_history')) {
-    db.run(`
-      CREATE TABLE identity_verification_history (
+  const historyCreateBody = (tableName: string) => `
+      CREATE TABLE ${tableName} (
         id TEXT PRIMARY KEY,
         verification_id TEXT NOT NULL REFERENCES identity_verifications(id) ON DELETE CASCADE,
         user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        submission_number INTEGER NOT NULL CHECK (submission_number >= 0 AND submission_number <= 5),
+        submission_number INTEGER NOT NULL CHECK (submission_number >= 0),
         document_type TEXT NOT NULL
           CHECK (document_type IN ('NATIONAL_ID', 'PASSPORT', 'DRIVERS_LICENSE')),
         document_number_last4 TEXT NOT NULL CHECK (length(document_number_last4) BETWEEN 1 AND 4),
@@ -735,24 +819,97 @@ export function ensureIdentityVerificationSchema(db: Database): boolean {
         created_at TEXT NOT NULL,
         UNIQUE (verification_id, submission_number)
       );
-    `);
+    `;
+
+  if (!tables.has('identity_verification_history')) {
+    db.run(historyCreateBody('identity_verification_history'));
+    changed = true;
+  } else if (tableSqlHasLegacyResubmissionCap(db, 'identity_verification_history')) {
+    rebuildTableAtomic(db, {
+      tableName: 'identity_verification_history',
+      createTempSql: historyCreateBody('identity_verification_history_new'),
+      columns: [
+        'id',
+        'verification_id',
+        'user_id',
+        'submission_number',
+        'document_type',
+        'document_number_last4',
+        'status',
+        'review_reason',
+        'reviewed_by',
+        'reviewed_at',
+        'submitted_at',
+        'created_at'
+      ]
+    });
     changed = true;
   }
 
-  if (!tables.has('identity_verification_checks')) {
-    db.run(`
-      CREATE TABLE identity_verification_checks (
+  const checksCreateBody = (tableName: string) => `
+      CREATE TABLE ${tableName} (
         id TEXT PRIMARY KEY,
         verification_id TEXT NOT NULL REFERENCES identity_verifications(id) ON DELETE CASCADE,
         user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        submission_number INTEGER NOT NULL CHECK (submission_number >= 0 AND submission_number <= 5),
+        submission_number INTEGER NOT NULL CHECK (submission_number >= 0),
         check_name TEXT NOT NULL,
         outcome TEXT NOT NULL CHECK (outcome IN ('PASS', 'FAIL', 'INCONCLUSIVE', 'PROVIDER_NOT_CONFIGURED')),
         severity TEXT NOT NULL CHECK (severity IN ('BLOCKING', 'ADVISORY')),
         reason TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
-    `);
+    `;
+
+  if (!tables.has('identity_verification_checks')) {
+    db.run(checksCreateBody('identity_verification_checks'));
+    changed = true;
+  } else if (tableSqlHasLegacyResubmissionCap(db, 'identity_verification_checks')) {
+    rebuildTableAtomic(db, {
+      tableName: 'identity_verification_checks',
+      createTempSql: checksCreateBody('identity_verification_checks_new'),
+      columns: [
+        'id',
+        'verification_id',
+        'user_id',
+        'submission_number',
+        'check_name',
+        'outcome',
+        'severity',
+        'reason',
+        'created_at'
+      ]
+    });
+    changed = true;
+  }
+
+  const ocrDiagCreateBody = (tableName: string) => `
+      CREATE TABLE ${tableName} (
+        id TEXT PRIMARY KEY,
+        verification_id TEXT NOT NULL REFERENCES identity_verifications(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        submission_number INTEGER NOT NULL CHECK (submission_number >= 0),
+        diagnostics_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE (verification_id, submission_number)
+      );
+    `;
+
+  if (!tables.has('identity_verification_ocr_diagnostics')) {
+    db.run(ocrDiagCreateBody('identity_verification_ocr_diagnostics'));
+    changed = true;
+  } else if (tableSqlHasLegacyResubmissionCap(db, 'identity_verification_ocr_diagnostics')) {
+    rebuildTableAtomic(db, {
+      tableName: 'identity_verification_ocr_diagnostics',
+      createTempSql: ocrDiagCreateBody('identity_verification_ocr_diagnostics_new'),
+      columns: [
+        'id',
+        'verification_id',
+        'user_id',
+        'submission_number',
+        'diagnostics_json',
+        'created_at'
+      ]
+    });
     changed = true;
   }
 
@@ -768,6 +925,10 @@ export function ensureIdentityVerificationSchema(db: Database): boolean {
   ensureIndex(
     'idx_identity_checks_verification',
     'CREATE INDEX idx_identity_checks_verification ON identity_verification_checks(verification_id, submission_number DESC);'
+  );
+  ensureIndex(
+    'idx_identity_ocr_diag_user',
+    'CREATE INDEX idx_identity_ocr_diag_user ON identity_verification_ocr_diagnostics(user_id, submission_number DESC);'
   );
 
   ensureIndex(
@@ -836,7 +997,16 @@ export function ensureIdentityVerificationSchema(db: Database): boolean {
     `
   );
 
-  // Enforce monotonic resubmission count capped at max_resubmissions (5).
+  // Enforce monotonic non-decrementing resubmission count for audit integrity (5-attempt cap removed).
+  if (
+    triggers.has('trg_identity_verif_resubmission_limit') &&
+    triggerSqlHasLegacyResubmissionCap(db, 'trg_identity_verif_resubmission_limit')
+  ) {
+    db.run('DROP TRIGGER trg_identity_verif_resubmission_limit');
+    triggers.delete('trg_identity_verif_resubmission_limit');
+    changed = true;
+  }
+
   ensureTrigger(
     'trg_identity_verif_resubmission_limit',
     `
@@ -844,7 +1014,6 @@ export function ensureIdentityVerificationSchema(db: Database): boolean {
       BEFORE UPDATE OF resubmission_count ON identity_verifications
       FOR EACH ROW
       WHEN NEW.resubmission_count < OLD.resubmission_count
-        OR NEW.resubmission_count > NEW.max_resubmissions
       BEGIN
         SELECT RAISE(ABORT, 'Invalid identity resubmission count transition');
       END;

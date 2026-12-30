@@ -780,7 +780,7 @@ async function runTests() {
         })
       }
     });
-    for (let attempt = 0; attempt <= 5; attempt++) {
+    for (let attempt = 0; attempt <= 6; attempt++) {
       const r = await submitWith({
         userId: 'w-p6d-resub-mismatch',
         documentNumber: '42101-5000001-1',
@@ -791,23 +791,16 @@ async function runTests() {
         assert.equal(r.data.submissionNumber, attempt);
         assert.equal(
           r.data.status,
-          attempt === 5 ? 'REJECTED' : 'RESUBMISSION_REQUIRED',
+          'RESUBMISSION_REQUIRED',
           `Attempt ${attempt} status mismatch`
         );
+        assert.equal(getCheck(r, 'DOCUMENT_IMAGE_PAIRING_CHECK')?.outcome, 'FAIL');
+        assert.equal(r.data.resubmission.remainingAttempts, null);
+        assert.equal(r.data.resubmission.maxResubmissions, null);
       }
     }
-    const sixth = await submitWith({
-      userId: 'w-p6d-resub-mismatch',
-      documentNumber: '42101-5000001-1',
-      extractor: mismatchExtractor
-    });
-    assert.equal(sixth.ok, false);
-    if (!sixth.ok) {
-      assert.equal(sixth.status, 409);
-      assert.equal(sixth.code, 'RESUBMISSION_LIMIT_REACHED');
-    }
 
-    // Also verify 5-attempt exhaustion on INCONCLUSIVE pairing
+    // Also verify repeated resubmissions past 5 on INCONCLUSIVE pairing
     seedWorker('w-p6d-resub-inc');
     const incExtractor = makeStubExtractor({
       status: 'EXTRACTED',
@@ -824,7 +817,7 @@ async function runTests() {
         })
       }
     });
-    for (let attempt = 0; attempt <= 5; attempt++) {
+    for (let attempt = 0; attempt <= 6; attempt++) {
       const r = await submitWith({
         userId: 'w-p6d-resub-inc',
         documentNumber: '42101-5000002-1',
@@ -832,8 +825,10 @@ async function runTests() {
       });
       assert.equal(r.ok, true);
       if (r.ok) {
-        assert.equal(r.data.status, attempt === 5 ? 'REJECTED' : 'RESUBMISSION_REQUIRED');
+        assert.equal(r.data.submissionNumber, attempt);
+        assert.equal(r.data.status, 'RESUBMISSION_REQUIRED');
         assert.equal(getCheck(r, 'DOCUMENT_IMAGE_PAIRING_CHECK')?.outcome, 'INCONCLUSIVE');
+        assert.equal(r.data.resubmission.remainingAttempts, null);
       }
     }
 

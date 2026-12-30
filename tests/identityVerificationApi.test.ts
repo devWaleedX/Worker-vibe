@@ -319,7 +319,8 @@ async function runTests() {
     assert.equal((status0.json?.paidProviders as Record<string, string>)?.duplicateFaceDetection, 'PROVIDER_NOT_CONFIGURED');
     assert.equal((status0.json?.paidProviders as Record<string, string>)?.livenessDetection, 'PROVIDER_NOT_CONFIGURED');
     assert.equal((status0.json?.paidProviders as Record<string, string>)?.documentAuthenticity, 'PROVIDER_NOT_CONFIGURED');
-    assert.equal((status0.json?.resubmission as Record<string, number>)?.remainingAttempts, 5);
+    assert.equal((status0.json?.resubmission as Record<string, unknown>)?.remainingAttempts, null);
+    assert.equal((status0.json?.resubmission as Record<string, unknown>)?.maxResubmissions, null);
 
     const reqPassport = await httpRequest(port, {
       method: 'GET',
@@ -935,28 +936,28 @@ async function runTests() {
     assert.equal(s0.json?.submissionNumber, 0);
     assert.match(String(s0.json?.decisionReason), /expired/i);
 
-    // Resubmissions 1..4 -> RESUBMISSION_REQUIRED; resubmission 5 -> REJECTED (limit exhausted)
-    for (let n = 1; n <= 5; n++) {
+    // Resubmissions 1..7 all succeed and stay RESUBMISSION_REQUIRED (5-attempt cap removed)
+    for (let n = 1; n <= 7; n++) {
       const sn = await sendResub();
       assert.equal(sn.status, 200, `Resubmission ${n} must succeed`);
       assert.equal(sn.json?.submissionNumber, n);
-      assert.equal(sn.json?.status, n === 5 ? 'REJECTED' : 'RESUBMISSION_REQUIRED');
+      assert.equal(sn.json?.status, 'RESUBMISSION_REQUIRED');
+      assert.equal((sn.json?.resubmission as Record<string, unknown>)?.resubmissionCount, n);
+      assert.equal((sn.json?.resubmission as Record<string, unknown>)?.remainingAttempts, null);
+      assert.equal((sn.json?.resubmission as Record<string, unknown>)?.maxResubmissions, null);
     }
 
-    // 6th resubmission blocked (409 RESUBMISSION_LIMIT_REACHED)
-    const s6 = await sendResub();
-    assert.equal(s6.status, 409);
-    assert.equal(s6.json?.code, 'RESUBMISSION_LIMIT_REACHED');
-
-    // History returns all 6 entries (0..5)
+    // History returns all 8 entries (0..7)
     const histRes = await httpRequest(ocrPort, {
       method: 'GET',
       path: '/api/auth/identity/history',
       token: tok('w-resub')
     });
     assert.equal(histRes.status, 200);
-    assert.equal((histRes.json?.history as unknown[]).length, 6);
-    assert.equal((histRes.json?.resubmission as Record<string, number>).remainingAttempts, 0);
+    assert.equal((histRes.json?.history as unknown[]).length, 8);
+    assert.equal((histRes.json?.resubmission as Record<string, unknown>).resubmissionCount, 7);
+    assert.equal((histRes.json?.resubmission as Record<string, unknown>).remainingAttempts, null);
+    assert.equal((histRes.json?.resubmission as Record<string, unknown>).maxResubmissions, null);
 
     // Matching OCR + future expiry on a fresh Worker -> APPROVED (Option A), paid checks stay PROVIDER_NOT_CONFIGURED
     seedUser('w-ocr-ok', 'USER', { feeStatus: 'PAID', feeMode: 'LIVE', paidAt, deadlineAt });

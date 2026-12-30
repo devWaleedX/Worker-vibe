@@ -55,6 +55,7 @@ import {
   deleteWorkerIdentityDocument,
   getRequiredDocumentCategories,
   getWorkerIdentityHistory,
+  getWorkerIdentityOcrDiagnostics,
   getWorkerIdentityStatus,
   isDevIdentityTestingAllowed,
   parseIdentityMultipartRequest,
@@ -1704,6 +1705,27 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
         res.status(result.status).json(result.data);
       } catch {
         res.status(500).json({ error: 'Unable to load identity submission history right now.' });
+      }
+    }
+  );
+
+  router.get(
+    '/auth/identity/ocr-diagnostics',
+    requireSameOriginWhenPresent,
+    scopedRateLimit('identity-ocr-diagnostics-auth', 60, 60_000),
+    requireAuth(['USER']),
+    async (req: AuthedRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      try {
+        const db = await getDb();
+        const result = getWorkerIdentityOcrDiagnostics(db, req.user!.id, identityDeps);
+        if (!result.ok) {
+          res.status(result.status).json({ code: result.code, error: result.error });
+          return;
+        }
+        res.status(result.status).json(result.data);
+      } catch {
+        res.status(500).json({ error: 'Unable to load OCR diagnostics right now.' });
       }
     }
   );

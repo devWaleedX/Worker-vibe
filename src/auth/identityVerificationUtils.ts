@@ -46,8 +46,8 @@ export interface IdentityDocumentRequirementView {
 export interface IdentityResubmissionInfo {
   canResubmit: boolean;
   resubmissionCount: number;
-  maxResubmissions: number;
-  remainingAttempts: number;
+  maxResubmissions: number | null;
+  remainingAttempts: number | null;
 }
 
 export interface IdentityCheckResult {
@@ -460,7 +460,7 @@ export interface IdentityStatusMeta {
 
 export function getIdentityStatusMeta(
   status: IdentityVerificationStatus,
-  remainingAttempts: number = IDENTITY_MAX_RESUBMISSIONS
+  remainingAttempts: number | null = IDENTITY_MAX_RESUBMISSIONS
 ): IdentityStatusMeta {
   switch (status) {
     case 'APPROVED':
@@ -488,9 +488,11 @@ export function getIdentityStatusMeta(
         description:
           'One or more details or document images did not pass initial verification checks. Review the feedback below and resubmit updated information.',
         nextAction:
-          remainingAttempts > 0
-            ? `You have ${remainingAttempts} resubmission ${remainingAttempts === 1 ? 'attempt' : 'attempts'} remaining.`
-            : 'No resubmission attempts remain. Contact support if you need assistance.',
+          remainingAttempts === null
+            ? 'You can update your details or images and resubmit your verification.'
+            : remainingAttempts > 0
+              ? `You have ${remainingAttempts} resubmission ${remainingAttempts === 1 ? 'attempt' : 'attempts'} remaining.`
+              : 'You can update your details or images and resubmit your verification.',
         tone: 'warning'
       };
     case 'REJECTED':
@@ -500,9 +502,11 @@ export function getIdentityStatusMeta(
         description:
           'Your verification submission was rejected. Check the reason listed below for details.',
         nextAction:
-          remainingAttempts > 0
-            ? `You may submit updated documents (${remainingAttempts} ${remainingAttempts === 1 ? 'attempt' : 'attempts'} remaining).`
-            : 'You have reached the maximum of 5 resubmissions for this verification cycle.',
+          remainingAttempts === null
+            ? 'You may submit updated documents to retry identity verification.'
+            : remainingAttempts > 0
+              ? `You may submit updated documents (${remainingAttempts} ${remainingAttempts === 1 ? 'attempt' : 'attempts'} remaining).`
+              : 'You may submit updated documents to retry identity verification.',
         tone: 'error'
       };
     case 'NOT_STARTED':
@@ -525,6 +529,7 @@ export function isIdentityEditable(
   if (status === 'APPROVED' || status === 'PENDING_REVIEW') return false;
   if (status === 'NOT_STARTED') return true;
   if (!resubmission) return false;
+  if (resubmission.remainingAttempts === null) return resubmission.canResubmit;
   return resubmission.canResubmit && resubmission.remainingAttempts > 0;
 }
 
@@ -552,7 +557,7 @@ export function getFriendlyIdentityError(
     case 'IDENTITY_UNDER_REVIEW':
       return 'Your submission is currently under review and cannot be changed.';
     case 'RESUBMISSION_LIMIT_REACHED':
-      return 'You have reached the maximum of 5 identity verification resubmissions.';
+      return 'Resubmission is currently unavailable. Please refresh and try again.';
     case 'DRAFT_REQUIRED':
       return 'Save your identity details first before uploading documents.';
     case 'FILE_TOO_LARGE':

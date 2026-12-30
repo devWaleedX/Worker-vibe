@@ -12,8 +12,16 @@ import {
 } from './ocr/countryRegistry.ts';
 import {
   GENERIC_DOCUMENT_PROFILE_ID,
+  isPermanentExpiryAllowed,
   resolveDocumentProfile
 } from './ocr/documentProfiles.ts';
+import {
+  buildDocumentDiagnostics,
+  createEmptyFieldDiagnostics,
+  mergeDocumentFieldOutcomes,
+  sanitizeOcrLanguageCode,
+  sanitizeSideDiagnostics
+} from './ocr/diagnostics.ts';
 import {
   isRemoteOrUnsupportedOcrPath,
   resolveUnifiedLocalLangDir,
@@ -37,9 +45,17 @@ import type {
   ExtractedFieldProvenance,
   GlobalOcrExtractRequest,
   NormalizedIdentityOcrResult,
+  OcrDiagnosticFieldName,
+  OcrDiagnosticRotationAngle,
+  OcrFieldDiagnosticCode,
+  OcrFieldDiagnosticsMap,
   OcrFieldSource,
   OcrImageSide,
   OcrMrzFormat,
+  OcrPassExecutionDiagnostic,
+  OcrPassStatus,
+  OcrSecondaryPassStatus,
+  OcrSideDiagnostics,
   OcrSideExtractionResult
 } from './ocr/types.ts';
 
@@ -48,6 +64,15 @@ export const LOCAL_OCR_SUPPORTED_LANGUAGES: readonly string[] = VERIFIED_OCR_LAN
 export const LOCAL_OCR_DEFAULT_MAX_CONCURRENCY = 2;
 export const LOCAL_OCR_DEFAULT_MAX_QUEUE = 8;
 export const LOCAL_OCR_DEFAULT_TIMEOUT_MS = 20_000;
+export const LOCAL_OCR_DEFAULT_ENGLISH_TIMEOUT_MS = 20_000;
+export const LOCAL_OCR_DEFAULT_URDU_TIMEOUT_MS = 18_000;
+export const LOCAL_OCR_BILINGUAL_OVERHEAD_MS = 2_000;
+export const LOCAL_OCR_DEFAULT_BILINGUAL_TOTAL_TIMEOUT_MS =
+  LOCAL_OCR_DEFAULT_ENGLISH_TIMEOUT_MS +
+  LOCAL_OCR_DEFAULT_URDU_TIMEOUT_MS +
+  LOCAL_OCR_BILINGUAL_OVERHEAD_MS; // 40,000 ms bounded ceiling per side
+export const LOCAL_OCR_MAX_TOTAL_TIMEOUT_MS = 60_000;
+export const LOCAL_OCR_MIN_PASS_BUDGET_MS = 1_000;
 export const LOCAL_OCR_MIN_READABLE_CHARS = 4;
 export const LOCAL_OCR_MIN_READABLE_CONFIDENCE = 25;
 export const LOCAL_OCR_MIN_FIELD_CONFIDENCE = 0.5;
@@ -80,6 +105,26 @@ export interface LocalOcrAssetStatus {
   reason?: string;
 }
 
+export interface LocalOcrPassRunnerInput {
+  imageBuffer: Buffer;
+  preprocessed: PreprocessedOcrImage;
+  assets: LocalOcrAssetStatus;
+  documentType: IdentityDocumentType;
+  side: OcrImageSide;
+  documentCountry?: string | null;
+  timeoutBudgetMs: number;
+  lockedRotationAngle?: OcrDiagnosticRotationAngle | null;
+}
+
+export type LocalOcrPassRunner = (
+  input: LocalOcrPassRunnerInput
+) => Promise<
+  ParsedIdentityOcrOutput & {
+    recognizedUrduMarkers?: boolean;
+    passDiagnostic: OcrPassExecutionDiagnostic;
+  }
+>;
+
 export interface LocalOcrOptions {
   language?: string;
   langPath?: string;
@@ -94,9 +139,13 @@ export interface LocalOcrOptions {
   maxConcurrency?: number;
   maxQueueSize?: number;
   jobTimeoutMs?: number;
+  englishTimeoutMs?: number;
+  urduTimeoutMs?: number;
+  totalTimeoutMs?: number;
   minFieldConfidence?: number;
   enableAlternatePsmFallback?: boolean;
   enableOrientationFallback?: boolean;
+  recognizePassRunner?: LocalOcrPassRunner;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -806,6 +855,7 @@ interface FieldCandidate<T> {
 type ConflictableIdentityField =
   | 'legalFullName'
   | 'dateOfBirth'
+  | 'issueDate'
   | 'documentNumber'
   | 'expiryDate'
   | 'documentCountry';
@@ -1207,6 +1257,8 @@ export interface ParsedIdentityOcrOutput {
   detectedMrzFormat: OcrMrzFormat | null;
   mrzStatus: 'VALID' | 'INVALID' | 'NOT_FOUND';
   conflictingFields?: ConflictableIdentityField[];
+  fieldOutcomes?: OcrFieldDiagnosticsMap;
+  lifetimeMarkerDetected?: boolean;
 }
 
 function mrzFormatToFieldSource(format: OcrMrzFormat): Extract<OcrFieldSource, 'mrz_td1' | 'mrz_td2' | 'mrz_td3'> {
@@ -1220,7 +1272,8 @@ function makeFieldProvenance<T>(
   source: OcrFieldSource,
   confidence: number | null,
   side: OcrImageSide,
-  checkDigitValidated?: boolean
+  checkDigitValidated?: boolean,
+  language?: string | null
 ): ExtractedFieldProvenance<T> {
   const entry: ExtractedFieldProvenance<T> = {
     value,
@@ -1228,10 +1281,128 @@ function makeFieldProvenance<T>(
     confidence,
     side
   };
+  if (language) {
+    entry.language = language;
+  }
   if (checkDigitValidated !== undefined) {
     entry.checkDigitValidated = checkDigitValidated;
   }
   return entry;
+}
+
+/**
+ * Pure non-PII helper returning booleans indicating whether a field's label/pattern
+ * appeared in OCR lines with a value-like token that failed parsing.
+ * Never returns or stores raw OCR text.
+ */
+function detectParseRejectedHints(
+  lines: readonly string[]
+): Record<OcrDiagnosticFieldName, boolean> {
+  const hints: Record<OcrDiagnosticFieldName, boolean> = {
+    legalFullName: false,
+    dateOfBirth: false,
+    issueDate: false,
+    documentNumber: false,
+    expiryDate: false,
+    documentCountry: false
+  };
+
+  const hasFollowingContent = (lineIdx: number, regex: RegExp, requireDigit = false): boolean => {
+    const line = lines[lineIdx];
+    const match = regex.exec(line);
+    if (!match) return false;
+    const tail = line.slice(match.index + match[0].length).replace(/^[\s:;|.,-]+/, '').trim();
+    const candidate = tail.length > 0 ? tail : lineIdx + 1 < lines.length ? lines[lineIdx + 1].trim() : '';
+    if (!candidate) return false;
+    return requireDigit ? /[\p{N}]/u.test(candidate) : candidate.length >= 2;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const urNorm = normalizeUrduForLabelMatch(line);
+
+    if (
+      !hints.legalFullName &&
+      !/\b(?:father|husband|mother|guardian)\b/i.test(line) &&
+      !/(?:والد|شوہر|والدہ|سرپرست)/.test(urNorm)
+    ) {
+      if (
+        hasFollowingContent(i, /\b(?:legal\s*full\s*name|full\s*name|holder\s*name|applicant\s*name|name)\b/i) ||
+        /(?:مکمل\s*نام|قانونی\s*نام|نام)\s*[:;|]/.test(urNorm)
+      ) {
+        hints.legalFullName = true;
+      }
+    }
+
+    if (!hints.dateOfBirth) {
+      if (
+        hasFollowingContent(i, /\b(?:date\s*of\s*birth|d\.?\s*o\.?\s*b\.?|birth\s*date|born)\b/i, true) ||
+        /تاریخ\s*(?:پیدائش|ولادت)/.test(urNorm)
+      ) {
+        hints.dateOfBirth = true;
+      }
+    }
+
+    if (!hints.issueDate) {
+      if (
+        hasFollowingContent(i, /\b(?:date\s*of\s*issue|issue\s*date|issued\s*on|d\.?\s*o\.?\s*i\.?)\b/i, true) ||
+        /تاریخ\s*(?:اجراء|اجرا)/.test(urNorm)
+      ) {
+        hints.issueDate = true;
+      }
+    }
+
+    if (!hints.expiryDate) {
+      if (
+        hasFollowingContent(
+          i,
+          /\b(?:date\s*of\s*expiry|expiry\s*date|expiration\s*date|expires\s*on|valid\s*(?:until|upto|up\s*to|thru|through)|validity|exp\.?\s*date|exp\.?)\b/i
+        ) ||
+        /(?:تاریخ\s*(?:تنسیخ|میعاد|ختم)|میعاد(?:\s*اختتام)?|آخری\s*تاریخ)/.test(urNorm)
+      ) {
+        hints.expiryDate = true;
+      }
+    }
+
+    if (!hints.documentNumber) {
+      if (
+        hasFollowingContent(
+          i,
+          /\b(?:identity\s*(?:number|no\.?)|cnic\s*(?:number|no\.?)?|nic\s*(?:number|no\.?)|id\s*(?:number|no\.?)|document\s*(?:number|no\.?))\b/i,
+          true
+        ) ||
+        /(?:(?:قومی\s*)?شناختی\s*(?:[کك]ارڈ\s*)?نمبر|[کك]ارڈ\s*نمبر)/.test(urNorm)
+      ) {
+        hints.documentNumber = true;
+      } else {
+        const normDigits = normalizeMixedScriptNumericText(line);
+        if (/\b\d{4,6}\s*-\s*\d{4,9}\s*-\s*\d{1,2}\b/.test(normDigits)) {
+          hints.documentNumber = true;
+        }
+      }
+    }
+
+    if (!hints.documentCountry) {
+      if (
+        hasFollowingContent(i, /\b(?:country\s*of\s*stay|issuing\s*country|country|nationality)\b/i) ||
+        /(?:ملک\s*قیام|جاری\s*[کك]نندہ\s*ملک|قومیت)/.test(urNorm)
+      ) {
+        hints.documentCountry = true;
+      }
+    }
+  }
+
+  return hints;
+}
+
+function decisionToFieldDiagnostic(
+  status: 'SELECTED' | 'CONFLICT' | 'LOW_CONFIDENCE' | 'NONE',
+  parseRejectedHint: boolean
+): OcrFieldDiagnosticCode {
+  if (status === 'SELECTED') return 'FOUND';
+  if (status === 'CONFLICT') return 'INTRA_SIDE_CONFLICT';
+  if (status === 'LOW_CONFIDENCE') return 'LOW_CONFIDENCE';
+  return parseRejectedHint ? 'PARSE_REJECTED' : 'MISSING';
 }
 
 /**
@@ -1249,6 +1420,7 @@ export function parseIdentityOcrText(params: {
   minFieldConfidence?: number;
   referenceDate?: Date;
   side?: OcrImageSide;
+  language?: string;
   ocrLines?: readonly OcrLineConfidence[];
 }): ParsedIdentityOcrOutput {
   const side: OcrImageSide =
@@ -1285,11 +1457,17 @@ export function parseIdentityOcrText(params: {
     .filter((l) => l.length > 0);
   const alphaNumCount = rawText.replace(/[^\p{L}\p{N}]/gu, '').length;
 
+  const fieldLanguage = sanitizeOcrLanguageCode(params.language);
+
   const makeEmptyResult = (
     unreadable: boolean,
     detectedMrzFormat: OcrMrzFormat | null,
     mrzStatus: 'VALID' | 'INVALID' | 'NOT_FOUND',
-    conflictingFields: ConflictableIdentityField[] = []
+    conflictingFields: ConflictableIdentityField[] = [],
+    fieldOutcomes: OcrFieldDiagnosticsMap = createEmptyFieldDiagnostics(
+      unreadable ? 'UNREADABLE' : 'MISSING'
+    ),
+    lifetimeMarkerDetected = false
   ): ParsedIdentityOcrOutput => {
     const emptyFields: LocalOcrExtractedFields = {
       legalFullName: null,
@@ -1324,6 +1502,8 @@ export function parseIdentityOcrText(params: {
       isUnreadable: unreadable,
       detectedMrzFormat,
       mrzStatus,
+      fieldOutcomes,
+      lifetimeMarkerDetected,
       ...(conflictingFields.length > 0 ? { conflictingFields } : {})
     };
   };
@@ -1457,6 +1637,10 @@ export function parseIdentityOcrText(params: {
   if (expiryDecision.status === 'CONFLICT') addConflict('expiryDate');
 
   let permanentDocument: boolean | undefined;
+  const lifetimeMarkerDetected = Boolean(
+    profileExtracted && profileExtracted.lifetimeMarkers.length > 0
+  );
+  let lifetimeDiagnosticOverride: OcrFieldDiagnosticCode | null = null;
   if (
     activeProfile &&
     activeProfile.config.expiryPolicy === 'OPTIONAL_WHEN_PERMANENT' &&
@@ -1469,6 +1653,7 @@ export function parseIdentityOcrText(params: {
       expiryDateSource = null;
       expiryDateConfidence = null;
       permanentDocument = undefined;
+      lifetimeDiagnosticOverride = 'INTRA_SIDE_CONFLICT';
       addConflict('expiryDate');
     } else {
       const lifetimeDecision = selectUnambiguousCandidate({
@@ -1481,15 +1666,23 @@ export function parseIdentityOcrText(params: {
       });
       if (lifetimeDecision.status === 'SELECTED') {
         permanentDocument = true;
+        lifetimeDiagnosticOverride = 'FOUND';
+      } else if (lifetimeDecision.status === 'LOW_CONFIDENCE') {
+        lifetimeDiagnosticOverride = 'LOW_CONFIDENCE';
+      } else if (lifetimeDecision.status === 'CONFLICT') {
+        lifetimeDiagnosticOverride = 'INTRA_SIDE_CONFLICT';
       }
     }
   }
 
+  let issueDateSanityRejected = false;
+  let expiryDateSanityConflict = false;
   // Cross-date sanity checks (never silently accept contradictory date orders).
   if (dateOfBirth && issueDate && issueDate < dateOfBirth) {
     issueDate = null;
     issueDateSource = null;
     issueDateConfidence = null;
+    issueDateSanityRejected = true;
   }
   if (
     expiryDate &&
@@ -1498,6 +1691,7 @@ export function parseIdentityOcrText(params: {
     expiryDate = null;
     expiryDateSource = null;
     expiryDateConfidence = null;
+    expiryDateSanityConflict = true;
     addConflict('expiryDate');
   }
 
@@ -1602,6 +1796,40 @@ export function parseIdentityOcrText(params: {
     }
   }
 
+  const rejectedHints = detectParseRejectedHints(lines);
+  const fieldOutcomes: OcrFieldDiagnosticsMap = {
+    legalFullName:
+      legalFullName !== null
+        ? 'FOUND'
+        : decisionToFieldDiagnostic(nameDecision.status, rejectedHints.legalFullName),
+    documentNumber:
+      documentNumber !== null
+        ? 'FOUND'
+        : decisionToFieldDiagnostic(docNumDecision.status, rejectedHints.documentNumber),
+    dateOfBirth:
+      dateOfBirth !== null
+        ? 'FOUND'
+        : decisionToFieldDiagnostic(dobDecision.status, rejectedHints.dateOfBirth),
+    issueDate:
+      issueDate !== null
+        ? 'FOUND'
+        : issueDateSanityRejected
+          ? 'PARSE_REJECTED'
+          : decisionToFieldDiagnostic(issueDecision.status, rejectedHints.issueDate),
+    expiryDate:
+      expiryDate !== null || permanentDocument === true
+        ? 'FOUND'
+        : expiryDateSanityConflict
+          ? 'INTRA_SIDE_CONFLICT'
+          : lifetimeDiagnosticOverride !== null
+            ? lifetimeDiagnosticOverride
+            : decisionToFieldDiagnostic(expiryDecision.status, rejectedHints.expiryDate),
+    documentCountry:
+      documentCountry !== null
+        ? 'FOUND'
+        : decisionToFieldDiagnostic(countryDecision.status, rejectedHints.documentCountry)
+  };
+
   const acceptedFieldCount =
     [
       legalFullName,
@@ -1619,7 +1847,21 @@ export function parseIdentityOcrText(params: {
     const isUnreadable =
       conflictingFields.length === 0 &&
       confidencePercent < LOCAL_OCR_MIN_READABLE_CONFIDENCE;
-    return makeEmptyResult(isUnreadable, detectedMrzFormat, mrzStatus, conflictingFields);
+    if (isUnreadable) {
+      for (const field of Object.keys(fieldOutcomes) as OcrDiagnosticFieldName[]) {
+        if (fieldOutcomes[field] === 'MISSING') {
+          fieldOutcomes[field] = 'UNREADABLE';
+        }
+      }
+    }
+    return makeEmptyResult(
+      isUnreadable,
+      detectedMrzFormat,
+      mrzStatus,
+      conflictingFields,
+      fieldOutcomes,
+      lifetimeMarkerDetected
+    );
   }
 
   const provenance: NonNullable<NormalizedIdentityOcrResult['provenance']> = {};
@@ -1628,7 +1870,9 @@ export function parseIdentityOcrText(params: {
       legalFullName,
       legalFullNameSource,
       legalFullNameConfidence,
-      side
+      side,
+      undefined,
+      fieldLanguage
     );
   }
   if (documentNumber !== null && documentNumberSource !== null) {
@@ -1637,7 +1881,8 @@ export function parseIdentityOcrText(params: {
       documentNumberSource,
       documentNumberConfidence,
       side,
-      documentNumberCheckDigit
+      documentNumberCheckDigit,
+      fieldLanguage
     );
   }
   if (dateOfBirth !== null && dateOfBirthSource !== null) {
@@ -1646,7 +1891,8 @@ export function parseIdentityOcrText(params: {
       dateOfBirthSource,
       dateOfBirthConfidence,
       side,
-      dateOfBirthCheckDigit
+      dateOfBirthCheckDigit,
+      fieldLanguage
     );
   }
   if (issueDate !== null && issueDateSource !== null) {
@@ -1654,7 +1900,9 @@ export function parseIdentityOcrText(params: {
       issueDate,
       issueDateSource,
       issueDateConfidence,
-      side
+      side,
+      undefined,
+      fieldLanguage
     );
   }
   if (expiryDate !== null && expiryDateSource !== null) {
@@ -1663,7 +1911,8 @@ export function parseIdentityOcrText(params: {
       expiryDateSource,
       expiryDateConfidence,
       side,
-      expiryDateCheckDigit
+      expiryDateCheckDigit,
+      fieldLanguage
     );
   }
   if (documentCountry !== null && documentCountrySource !== null) {
@@ -1671,20 +1920,50 @@ export function parseIdentityOcrText(params: {
       documentCountry,
       documentCountrySource,
       documentCountryConfidence,
-      side
+      side,
+      undefined,
+      fieldLanguage
     );
   }
   if (surname !== null && mrzSource !== null) {
-    provenance.surname = makeFieldProvenance(surname, mrzSource, mrzConfidence, side);
+    provenance.surname = makeFieldProvenance(
+      surname,
+      mrzSource,
+      mrzConfidence,
+      side,
+      undefined,
+      fieldLanguage
+    );
   }
   if (givenNames !== null && mrzSource !== null) {
-    provenance.givenNames = makeFieldProvenance(givenNames, mrzSource, mrzConfidence, side);
+    provenance.givenNames = makeFieldProvenance(
+      givenNames,
+      mrzSource,
+      mrzConfidence,
+      side,
+      undefined,
+      fieldLanguage
+    );
   }
   if (nationality !== null && mrzSource !== null) {
-    provenance.nationality = makeFieldProvenance(nationality, mrzSource, mrzConfidence, side);
+    provenance.nationality = makeFieldProvenance(
+      nationality,
+      mrzSource,
+      mrzConfidence,
+      side,
+      undefined,
+      fieldLanguage
+    );
   }
   if (sex !== null && mrzSource !== null) {
-    provenance.sex = makeFieldProvenance(sex, mrzSource, mrzConfidence, side);
+    provenance.sex = makeFieldProvenance(
+      sex,
+      mrzSource,
+      mrzConfidence,
+      side,
+      undefined,
+      fieldLanguage
+    );
   }
 
   const fields: LocalOcrExtractedFields = {
@@ -1744,6 +2023,8 @@ export function parseIdentityOcrText(params: {
     isUnreadable: false,
     detectedMrzFormat,
     mrzStatus,
+    fieldOutcomes,
+    lifetimeMarkerDetected,
     ...(conflictingFields.length > 0 ? { conflictingFields } : {})
   };
 }
@@ -2138,11 +2419,51 @@ export function mergeBilingualSideResults(
     side?: OcrImageSide;
   }
 ): ParsedIdentityOcrOutput {
-  if (primary.isUnreadable && !secondary.isUnreadable && secondary.extractedFieldCount > 0) {
-    return secondary;
+  const buildUnreadablePreservedResult = (
+    winner: ParsedIdentityOcrOutput,
+    other: ParsedIdentityOcrOutput
+  ): ParsedIdentityOcrOutput => {
+    const mergedOutcomes = mergeDocumentFieldOutcomes(
+      primary.fieldOutcomes,
+      secondary.fieldOutcomes,
+      'bilingual'
+    );
+    const resolved: Record<OcrDiagnosticFieldName, boolean> = {
+      legalFullName: Boolean(winner.fields.legalFullName),
+      dateOfBirth: Boolean(winner.fields.dateOfBirth),
+      issueDate: Boolean(winner.fields.issueDate),
+      documentNumber: Boolean(winner.fields.documentNumber),
+      expiryDate: Boolean(winner.fields.expiryDate) || winner.fields.permanentDocument === true,
+      documentCountry: Boolean(winner.fields.documentCountry)
+    };
+    for (const field of Object.keys(mergedOutcomes) as OcrDiagnosticFieldName[]) {
+      if (resolved[field]) {
+        mergedOutcomes[field] = 'FOUND';
+      }
+    }
+    return {
+      ...winner,
+      fieldOutcomes: mergedOutcomes,
+      lifetimeMarkerDetected: Boolean(
+        winner.lifetimeMarkerDetected || other.lifetimeMarkerDetected
+      )
+    };
+  };
+
+  if (
+    primary.isUnreadable &&
+    !primary.conflictingFields?.length &&
+    !secondary.isUnreadable &&
+    secondary.extractedFieldCount > 0
+  ) {
+    return buildUnreadablePreservedResult(secondary, primary);
   }
-  if (secondary.isUnreadable && secondary.extractedFieldCount === 0 && !secondary.conflictingFields?.length) {
-    return primary;
+  if (
+    secondary.isUnreadable &&
+    secondary.extractedFieldCount === 0 &&
+    !secondary.conflictingFields?.length
+  ) {
+    return buildUnreadablePreservedResult(primary, secondary);
   }
 
   const side: OcrImageSide =
@@ -2162,11 +2483,18 @@ export function mergeBilingualSideResults(
     (options.documentType === 'PASSPORT' ? 'data_page' : 'front');
 
   const conflictingFields: ConflictableIdentityField[] = [];
+  const intraSideConflicts = new Set<ConflictableIdentityField>();
   const addConflict = (field: ConflictableIdentityField) => {
     if (!conflictingFields.includes(field)) conflictingFields.push(field);
   };
-  for (const f of primary.conflictingFields ?? []) addConflict(f);
-  for (const f of secondary.conflictingFields ?? []) addConflict(f);
+  for (const f of primary.conflictingFields ?? []) {
+    intraSideConflicts.add(f);
+    addConflict(f);
+  }
+  for (const f of secondary.conflictingFields ?? []) {
+    intraSideConflicts.add(f);
+    addConflict(f);
+  }
 
   const pickHigherConf = <T>(
     pVal: T,
@@ -2235,27 +2563,17 @@ export function mergeBilingualSideResults(
     (a, b) => a === b
   );
 
-  // Issue date (informative field; clear on conflict without adding false error on unrelated checks)
-  let issueDate: string | null = null;
-  let issueDateProv: ExtractedFieldProvenance<string> | undefined;
-  if (primary.fields.issueDate && secondary.fields.issueDate) {
-    if (primary.fields.issueDate === secondary.fields.issueDate) {
-      const picked = pickHigherConf(
-        primary.fields.issueDate,
-        primary.provenance.issueDate,
-        secondary.fields.issueDate,
-        secondary.provenance.issueDate
-      );
-      issueDate = picked.value;
-      issueDateProv = picked.prov;
-    }
-  } else if (primary.fields.issueDate) {
-    issueDate = primary.fields.issueDate;
-    issueDateProv = primary.provenance.issueDate;
-  } else if (secondary.fields.issueDate) {
-    issueDate = secondary.fields.issueDate;
-    issueDateProv = secondary.provenance.issueDate;
-  }
+  // Issue date: retain strongest matching value; mark conflict INCONCLUSIVE when languages disagree.
+  const issue = reconcileField(
+    'issueDate',
+    primary.fields.issueDate,
+    primary.provenance.issueDate,
+    secondary.fields.issueDate,
+    secondary.provenance.issueDate,
+    (a, b) => a === b
+  );
+  let issueDate: string | null = issue.value;
+  let issueDateProv: ExtractedFieldProvenance<string> | undefined = issue.prov;
 
   // Expiry date + lifetime/permanent conflict check
   const pPerm = primary.fields.permanentDocument === true;
@@ -2395,6 +2713,32 @@ export function mergeBilingualSideResults(
     isUnreadable
   };
 
+  const mergedOutcomes = mergeDocumentFieldOutcomes(
+    primary.fieldOutcomes,
+    secondary.fieldOutcomes,
+    'bilingual'
+  );
+  const resolvedValues: Record<OcrDiagnosticFieldName, boolean> = {
+    legalFullName: Boolean(legalFullName),
+    dateOfBirth: Boolean(dob.value),
+    issueDate: Boolean(issueDate),
+    documentNumber: Boolean(docNum.value),
+    expiryDate: Boolean(expiryDate) || permanentDocument === true,
+    documentCountry: Boolean(country.value)
+  };
+  for (const field of Object.keys(mergedOutcomes) as OcrDiagnosticFieldName[]) {
+    if (resolvedValues[field]) {
+      mergedOutcomes[field] = 'FOUND';
+    } else if (conflictingFields.includes(field)) {
+      mergedOutcomes[field] = intraSideConflicts.has(field)
+        ? 'INTRA_SIDE_CONFLICT'
+        : 'CROSS_SCRIPT_CONFLICT';
+    }
+  }
+  const lifetimeMarkerDetected = Boolean(
+    primary.lifetimeMarkerDetected || secondary.lifetimeMarkerDetected
+  );
+
   return {
     fields,
     provenance,
@@ -2403,6 +2747,8 @@ export function mergeBilingualSideResults(
     isUnreadable,
     detectedMrzFormat: primary.detectedMrzFormat,
     mrzStatus: primary.mrzStatus,
+    fieldOutcomes: mergedOutcomes,
+    lifetimeMarkerDetected,
     ...(conflictingFields.length > 0 ? { conflictingFields } : {})
   };
 }
@@ -2454,8 +2800,39 @@ export function createLocalTesseractOcrExtractor(
     Math.min(32, Math.floor(options.maxQueueSize ?? LOCAL_OCR_DEFAULT_MAX_QUEUE))
   );
   const jobTimeoutMs = Math.max(
-    1000,
-    Math.min(60_000, Math.floor(options.jobTimeoutMs ?? LOCAL_OCR_DEFAULT_TIMEOUT_MS))
+    LOCAL_OCR_MIN_PASS_BUDGET_MS,
+    Math.min(
+      LOCAL_OCR_MAX_TOTAL_TIMEOUT_MS,
+      Math.floor(options.jobTimeoutMs ?? LOCAL_OCR_DEFAULT_TIMEOUT_MS)
+    )
+  );
+  const englishBudgetMs = Math.max(
+    LOCAL_OCR_MIN_PASS_BUDGET_MS,
+    Math.min(
+      LOCAL_OCR_MAX_TOTAL_TIMEOUT_MS,
+      Math.floor(options.englishTimeoutMs ?? jobTimeoutMs)
+    )
+  );
+  const urduBudgetMs = Math.max(
+    0,
+    Math.min(
+      LOCAL_OCR_MAX_TOTAL_TIMEOUT_MS,
+      Math.floor(
+        options.urduTimeoutMs ??
+          Math.min(LOCAL_OCR_DEFAULT_URDU_TIMEOUT_MS, jobTimeoutMs)
+      )
+    )
+  );
+  const defaultBilingualTotalBudgetMs = Math.min(
+    LOCAL_OCR_MAX_TOTAL_TIMEOUT_MS,
+    englishBudgetMs + Math.max(0, urduBudgetMs) + LOCAL_OCR_BILINGUAL_OVERHEAD_MS
+  );
+  const bilingualTotalBudgetMs = Math.max(
+    LOCAL_OCR_MIN_PASS_BUDGET_MS,
+    Math.min(
+      LOCAL_OCR_MAX_TOTAL_TIMEOUT_MS,
+      Math.floor(options.totalTimeoutMs ?? defaultBilingualTotalBudgetMs)
+    )
   );
   const minFieldConfidence = options.minFieldConfidence ?? LOCAL_OCR_MIN_FIELD_CONFIDENCE;
   const semaphore = new BoundedSemaphore(maxConcurrency, maxQueueSize);
@@ -2463,18 +2840,20 @@ export function createLocalTesseractOcrExtractor(
   const enableAlternatePsmFallback = options.enableAlternatePsmFallback ?? true;
   const enableOrientationFallback = options.enableOrientationFallback ?? true;
 
-  const runSingleSideRecognition = async (
-    imageBuffer: Buffer,
-    assets: LocalOcrAssetStatus,
-    documentType: IdentityDocumentType,
-    side: OcrImageSide,
-    documentCountry?: string | null,
-    timeoutBudgetMs?: number
-  ): Promise<ParsedIdentityOcrOutput & { recognizedUrduMarkers?: boolean }> => {
-    const preprocessed = await preprocessImageForOcrVariants(imageBuffer);
+  const runSingleSideRecognition: LocalOcrPassRunner = async ({
+    preprocessed,
+    assets,
+    documentType,
+    side,
+    documentCountry,
+    timeoutBudgetMs,
+    lockedRotationAngle
+  }) => {
+    const passStartedAt = Date.now();
+    const passLanguage = sanitizeOcrLanguageCode(assets.language) ?? 'eng';
     const effectiveTimeoutMs = Math.max(
-      1000,
-      Math.min(jobTimeoutMs, Math.floor(timeoutBudgetMs ?? jobTimeoutMs))
+      LOCAL_OCR_MIN_PASS_BUDGET_MS,
+      Math.min(LOCAL_OCR_MAX_TOTAL_TIMEOUT_MS, Math.floor(timeoutBudgetMs))
     );
     const deadlineMs = Date.now() + effectiveTimeoutMs;
     let cancelled = false;
@@ -2521,14 +2900,23 @@ export function createLocalTesseractOcrExtractor(
           errorHandler: () => {}
         });
 
+        const psmToLabel = (psm: PSM): string => {
+          if (psm === PSM.SPARSE_TEXT) return 'SPARSE_TEXT';
+          if (psm === PSM.SINGLE_BLOCK) return 'SINGLE_BLOCK';
+          return 'AUTO';
+        };
+
         const recognizeOnce = async (
           img: Buffer,
-          psm: PSM
+          psm: PSM,
+          rotationAngle: OcrDiagnosticRotationAngle
         ): Promise<{
           parsed: ParsedIdentityOcrOutput;
           confidence: number;
           score: number;
           recognizedUrduMarkers: boolean;
+          psmLabel: string;
+          rotationAngle: OcrDiagnosticRotationAngle;
         }> => {
           if (cancelled || !worker) {
             throw new Error('OCR_TIMEOUT');
@@ -2554,42 +2942,79 @@ export function createLocalTesseractOcrExtractor(
             confidencePercent: confidence,
             minFieldConfidence,
             side,
+            language: passLanguage,
             ocrLines
           });
           return {
             parsed,
             confidence,
             score: scoreParsedOcrCandidate(parsed, confidence),
-            recognizedUrduMarkers: textHasUrduPakistanCnicMarkers(text)
+            recognizedUrduMarkers: textHasUrduPakistanCnicMarkers(text),
+            psmLabel: psmToLabel(psm),
+            rotationAngle
           };
         };
 
-        // Pass 0: Enhanced image with PSM.AUTO. Stop immediately if sufficient.
-        let best = await recognizeOnce(preprocessed.buffer, PSM.AUTO);
+        const finalizeBest = (candidate: Awaited<ReturnType<typeof recognizeOnce>>) => ({
+          ...candidate.parsed,
+          recognizedUrduMarkers: candidate.recognizedUrduMarkers,
+          passDiagnostic: {
+            language: passLanguage,
+            executed: true,
+            status: candidate.parsed.isUnreadable ? 'UNREADABLE' : 'SUCCESS',
+            durationMs: Math.max(0, Math.round(Date.now() - passStartedAt)),
+            budgetMs: effectiveTimeoutMs,
+            winningPsm: candidate.psmLabel,
+            winningRotationAngle: candidate.rotationAngle,
+            recognizedUrduMarkers: candidate.recognizedUrduMarkers
+          } satisfies OcrPassExecutionDiagnostic
+        });
+
+        const hasLockedOrientation =
+          lockedRotationAngle === 0 ||
+          lockedRotationAngle === 90 ||
+          lockedRotationAngle === 180 ||
+          lockedRotationAngle === 270;
+        const baseAngle: OcrDiagnosticRotationAngle = hasLockedOrientation
+          ? lockedRotationAngle
+          : 0;
+        const baseBuffer =
+          baseAngle === 0
+            ? preprocessed.buffer
+            : await sharp(preprocessed.buffer).rotate(baseAngle).png().toBuffer();
+        const baseFallbackBuffer =
+          baseAngle === 0
+            ? preprocessed.fallbackBuffer
+            : await sharp(preprocessed.fallbackBuffer).rotate(baseAngle).png().toBuffer();
+
+        // Pass 0: Enhanced image at base orientation with PSM.AUTO. Stop immediately if sufficient.
+        let best = await recognizeOnce(baseBuffer, PSM.AUTO, baseAngle);
         if (isSufficientOcrResult(best.parsed, side)) {
-          return { ...best.parsed, recognizedUrduMarkers: best.recognizedUrduMarkers };
+          return finalizeBest(best);
         }
 
         // Bounded alternate PSM & clean fallback passes (single reused worker).
         if (enableAlternatePsmFallback) {
           if (!cancelled && deadlineMs - Date.now() >= LOCAL_OCR_MIN_FALLBACK_BUDGET_MS) {
-            const sparseTry = await recognizeOnce(preprocessed.buffer, PSM.SPARSE_TEXT);
+            const sparseTry = await recognizeOnce(baseBuffer, PSM.SPARSE_TEXT, baseAngle);
             if (shouldAdoptFallbackCandidate(best, sparseTry)) best = sparseTry;
             if (isSufficientOcrResult(best.parsed, side)) {
-              return { ...best.parsed, recognizedUrduMarkers: best.recognizedUrduMarkers };
+              return finalizeBest(best);
             }
           }
           if (!cancelled && deadlineMs - Date.now() >= LOCAL_OCR_MIN_FALLBACK_BUDGET_MS) {
-            const cleanTry = await recognizeOnce(preprocessed.fallbackBuffer, PSM.SINGLE_BLOCK);
+            const cleanTry = await recognizeOnce(baseFallbackBuffer, PSM.SINGLE_BLOCK, baseAngle);
             if (shouldAdoptFallbackCandidate(best, cleanTry)) best = cleanTry;
             if (isSufficientOcrResult(best.parsed, side)) {
-              return { ...best.parsed, recognizedUrduMarkers: best.recognizedUrduMarkers };
+              return finalizeBest(best);
             }
           }
         }
 
-        // Bounded orientation fallback ONLY when no structured fields were extracted and confidence is low.
+        // Bounded orientation fallback ONLY when orientation is not already locked by the
+        // primary pass on the same card image, no structured fields were extracted, and confidence is low.
         if (
+          !hasLockedOrientation &&
           enableOrientationFallback &&
           best.parsed.extractedFieldCount === 0 &&
           best.confidence < LOCAL_OCR_ORIENTATION_RETRY_CONFIDENCE_CEILING
@@ -2600,15 +3025,15 @@ export function createLocalTesseractOcrExtractor(
               break;
             }
             const rotatedBuf = await sharp(preprocessed.buffer).rotate(angle).png().toBuffer();
-            const rotTry = await recognizeOnce(rotatedBuf, PSM.AUTO);
+            const rotTry = await recognizeOnce(rotatedBuf, PSM.AUTO, angle);
             if (shouldAdoptFallbackCandidate(best, rotTry)) best = rotTry;
             if (isSufficientOcrResult(best.parsed, side)) {
-              return { ...best.parsed, recognizedUrduMarkers: best.recognizedUrduMarkers };
+              return finalizeBest(best);
             }
           }
         }
 
-        return { ...best.parsed, recognizedUrduMarkers: best.recognizedUrduMarkers };
+        return finalizeBest(best);
       })();
 
       const timeoutPromise = new Promise<never>((_, reject) => {
@@ -2688,6 +3113,11 @@ export function createLocalTesseractOcrExtractor(
         documentType: params.documentType,
         documentCountry: params.documentCountry
       });
+      const expectedProfileId = activeProfile?.id ?? GENERIC_DOCUMENT_PROFILE_ID;
+      const permanentExpiryAllowed = isPermanentExpiryAllowed(
+        params.documentType,
+        params.documentCountry
+      );
       const secondaryLangDir =
         !useExplicitLanguage &&
         params.documentType !== 'PASSPORT' &&
@@ -2710,56 +3140,328 @@ export function createLocalTesseractOcrExtractor(
             gzip: secondaryLangDir.gzip
           }
         : null;
+      const primaryLangCode = sanitizeOcrLanguageCode(assets.language);
+      const secondaryLangCode = secondaryAssets
+        ? sanitizeOcrLanguageCode(secondaryAssets.language)
+        : null;
+      const primaryHasEng = assets.languages?.includes('eng') ?? assets.language.includes('eng');
+      const primaryHasUrd = assets.languages?.includes('urd') ?? assets.language.includes('urd');
+      const secondaryIsUrd = secondaryAssets
+        ? (secondaryAssets.languages?.includes('urd') ?? secondaryAssets.language.includes('urd'))
+        : false;
 
+      const passRunner: LocalOcrPassRunner = options.recognizePassRunner ?? runSingleSideRecognition;
+      const profileRequestsUrdu = Boolean(
+        !useExplicitLanguage &&
+          params.documentType !== 'PASSPORT' &&
+          activeProfile?.config.ocrLanguages.includes('urd')
+      );
+      const urduPackMissing = Boolean(
+        profileRequestsUrdu &&
+          !secondaryAssets &&
+          (languagePlan?.missingSecondaryLanguages.includes('urd') || !languagePlan?.secondaryLangDir)
+      );
+      const missingSecondaryStatus: OcrSecondaryPassStatus = urduPackMissing
+        ? 'SKIPPED_PACK_MISSING'
+        : 'SKIPPED_NO_PROFILE';
+
+      const buildFallbackSideDiag = (
+        side: OcrImageSide,
+        status: 'FAILED' | 'UNREADABLE',
+        primaryPassStatus: OcrPassStatus = status === 'FAILED' ? 'FAILED_ERROR' : 'UNREADABLE'
+      ): OcrSideDiagnostics =>
+        sanitizeSideDiagnostics({
+          side,
+          status,
+          ocrProfileId: expectedProfileId,
+          primaryLanguage: primaryLangCode,
+          secondaryLanguage: secondaryLangCode,
+          englishExecuted: false,
+          urduExecuted: false,
+          merged: false,
+          secondaryPassStatus: secondaryAssets ? 'FAILED_ERROR' : missingSecondaryStatus,
+          primaryPass: {
+            language: primaryLangCode ?? 'eng',
+            executed: false,
+            status: primaryPassStatus,
+            durationMs: null,
+            budgetMs: englishBudgetMs,
+            winningPsm: null,
+            winningRotationAngle: null
+          },
+          secondaryPass: secondaryAssets
+            ? {
+                language: secondaryLangCode ?? 'urd',
+                executed: false,
+                status: 'FAILED_ERROR',
+                durationMs: null,
+                budgetMs: urduBudgetMs,
+                winningPsm: null,
+                winningRotationAngle: null
+              }
+            : null,
+          fieldOutcomes: createEmptyFieldDiagnostics(
+            status === 'UNREADABLE' ? 'UNREADABLE' : 'MISSING'
+          ),
+          conflictingFields: [],
+          lifetimeMarkerDetected: false,
+          totalDurationMs: null
+        })!;
+
+      /**
+       * Guaranteed Sequential Bilingual OCR (Phase 7G):
+       * 1. Preprocess the image once (throws on corrupt/undecodable bytes).
+       * 2. Execute primary language (English) with its own independent `englishBudgetMs`.
+       * 3. For profiles requesting Urdu (PK + NATIONAL_ID only) with a verified local Urdu pack:
+       *    ALWAYS execute Urdu afterward with its own independent `urduBudgetMs` (capped only
+       *    by the bounded `bilingualTotalBudgetMs` ceiling) — even if English extracted all fields
+       *    or timed out.
+       * 4. Safely merge both results field by field, preserving provenance and flagging conflicts.
+       */
       const runSideWithOptionalSecondary = async (
         imgBuffer: Buffer,
         side: OcrImageSide
-      ): Promise<ParsedIdentityOcrOutput> => {
+      ): Promise<
+        | { ok: true; parsed: ParsedIdentityOcrOutput; diagnostics: OcrSideDiagnostics }
+        | { ok: false; code: 'OCR_TIMEOUT' | 'OCR_ERROR'; diagnostics: OcrSideDiagnostics }
+      > => {
+        const preprocessed = await preprocessImageForOcrVariants(imgBuffer);
         const sideStartedAt = Date.now();
-        const primaryParsed = await runSingleSideRecognition(
-          imgBuffer,
-          assets,
-          params.documentType,
-          side,
-          params.documentCountry,
-          jobTimeoutMs
-        );
-        if (!secondaryAssets) return primaryParsed;
 
-        const remainingMs = jobTimeoutMs - (Date.now() - sideStartedAt);
-        if (remainingMs < LOCAL_OCR_MIN_FALLBACK_BUDGET_MS) {
-          return primaryParsed;
-        }
+        let primaryParsed: ParsedIdentityOcrOutput | null = null;
+        let primaryPassDiag: OcrPassExecutionDiagnostic;
+        let primaryError: 'NONE' | 'TIMEOUT' | 'ERROR' = 'NONE';
+        const primaryStartedAt = Date.now();
         try {
-          const secondaryParsed = await runSingleSideRecognition(
-            imgBuffer,
-            secondaryAssets,
-            params.documentType,
-            side,
-            params.documentCountry,
-            remainingMs
-          );
-          // Do not let an Urdu LSTM pass hallucinate over pure English pixels when the
-          // primary English pass already extracted structured fields and zero real Urdu
-          // CNIC labels/markers were recognized.
-          const isUrduPass = secondaryAssets.languages?.includes('urd') ?? false;
-          if (
-            isUrduPass &&
-            !secondaryParsed.recognizedUrduMarkers &&
-            !primaryParsed.isUnreadable &&
-            primaryParsed.extractedFieldCount > 0
-          ) {
-            return primaryParsed;
-          }
-          return mergeBilingualSideResults(primaryParsed, secondaryParsed, {
+          const primaryOutcome = await passRunner({
+            imageBuffer: imgBuffer,
+            preprocessed,
+            assets,
             documentType: params.documentType,
+            side,
             documentCountry: params.documentCountry,
-            side
+            timeoutBudgetMs: englishBudgetMs
           });
-        } catch {
-          // Safe English fallback: never fail the whole request if secondary pass fails,
-          // and never claim secondary OCR succeeded.
-          return primaryParsed;
+          primaryParsed = primaryOutcome;
+          primaryPassDiag = {
+            ...primaryOutcome.passDiagnostic,
+            executed: true,
+            status:
+              primaryOutcome.passDiagnostic.status ??
+              (primaryOutcome.isUnreadable ? 'UNREADABLE' : 'SUCCESS'),
+            durationMs:
+              primaryOutcome.passDiagnostic.durationMs ??
+              Math.max(0, Math.round(Date.now() - primaryStartedAt)),
+            budgetMs: primaryOutcome.passDiagnostic.budgetMs ?? englishBudgetMs
+          };
+        } catch (err) {
+          const isTimeout = err instanceof Error && err.message === 'OCR_TIMEOUT';
+          primaryError = isTimeout ? 'TIMEOUT' : 'ERROR';
+          primaryPassDiag = {
+            language: primaryLangCode ?? 'eng',
+            executed: true,
+            status: isTimeout ? 'FAILED_TIMEOUT' : 'FAILED_ERROR',
+            durationMs: Math.max(0, Math.round(Date.now() - primaryStartedAt)),
+            budgetMs: englishBudgetMs,
+            winningPsm: null,
+            winningRotationAngle: null
+          };
+        }
+
+        const makeDiag = (
+          finalParsed: ParsedIdentityOcrOutput | null,
+          secondaryPassStatus: OcrSecondaryPassStatus,
+          urduExecuted: boolean,
+          merged: boolean,
+          secondaryPass: OcrPassExecutionDiagnostic | null,
+          sideStatusOverride?: 'FAILED' | 'UNREADABLE'
+        ): OcrSideDiagnostics =>
+          sanitizeSideDiagnostics({
+            side,
+            status:
+              sideStatusOverride ??
+              (finalParsed === null
+                ? 'FAILED'
+                : finalParsed.isUnreadable
+                  ? 'UNREADABLE'
+                  : 'EXTRACTED'),
+            ocrProfileId: finalParsed?.fields.ocrProfileId ?? expectedProfileId,
+            primaryLanguage: primaryLangCode,
+            secondaryLanguage: secondaryLangCode ?? (urduPackMissing ? 'urd' : null),
+            englishExecuted: primaryHasEng && primaryPassDiag.executed,
+            urduExecuted,
+            merged,
+            secondaryPassStatus,
+            primaryPass: primaryPassDiag,
+            secondaryPass,
+            fieldOutcomes:
+              finalParsed?.fieldOutcomes ??
+              createEmptyFieldDiagnostics(sideStatusOverride === 'UNREADABLE' ? 'UNREADABLE' : 'MISSING'),
+            conflictingFields: finalParsed?.conflictingFields ?? [],
+            lifetimeMarkerDetected: Boolean(finalParsed?.lifetimeMarkerDetected),
+            englishDurationMs: primaryPassDiag.durationMs,
+            urduDurationMs: secondaryPass?.durationMs ?? null,
+            totalDurationMs: Math.max(0, Math.round(Date.now() - sideStartedAt))
+          })!;
+
+        // No secondary pack available (either non-PK profile OR missing/invalid Urdu pack).
+        if (!secondaryAssets) {
+          const skippedPass: OcrPassExecutionDiagnostic | null = urduPackMissing
+            ? {
+                language: 'urd',
+                executed: false,
+                status: 'SKIPPED_PACK_MISSING',
+                durationMs: null,
+                budgetMs: urduBudgetMs,
+                winningPsm: null,
+                winningRotationAngle: null
+              }
+            : null;
+          if (!primaryParsed) {
+            return {
+              ok: false,
+              code: primaryError === 'TIMEOUT' ? 'OCR_TIMEOUT' : 'OCR_ERROR',
+              diagnostics: makeDiag(null, missingSecondaryStatus, primaryHasUrd, false, skippedPass, 'FAILED')
+            };
+          }
+          return {
+            ok: true,
+            parsed: primaryParsed,
+            diagnostics: makeDiag(primaryParsed, missingSecondaryStatus, primaryHasUrd, false, skippedPass)
+          };
+        }
+
+        // Independent Urdu budget capped only by the bounded per-side ceiling so English
+        // can never silently consume Urdu's budget under normal operating limits.
+        const remainingTotalMs = bilingualTotalBudgetMs - (Date.now() - sideStartedAt);
+        const effectiveUrduBudgetMs = Math.min(urduBudgetMs, remainingTotalMs);
+        if (effectiveUrduBudgetMs < LOCAL_OCR_MIN_PASS_BUDGET_MS) {
+          const lowBudgetPass: OcrPassExecutionDiagnostic = {
+            language: secondaryLangCode ?? 'urd',
+            executed: false,
+            status: 'SKIPPED_LOW_BUDGET',
+            durationMs: null,
+            budgetMs: Math.max(0, Math.round(effectiveUrduBudgetMs)),
+            winningPsm: null,
+            winningRotationAngle: null
+          };
+          if (!primaryParsed) {
+            return {
+              ok: false,
+              code: primaryError === 'TIMEOUT' ? 'OCR_TIMEOUT' : 'OCR_ERROR',
+              diagnostics: makeDiag(null, 'SKIPPED_LOW_BUDGET', primaryHasUrd, false, lowBudgetPass, 'FAILED')
+            };
+          }
+          return {
+            ok: true,
+            parsed: primaryParsed,
+            diagnostics: makeDiag(primaryParsed, 'SKIPPED_LOW_BUDGET', primaryHasUrd, false, lowBudgetPass)
+          };
+        }
+
+        const lockedRotationAngle: OcrDiagnosticRotationAngle | null =
+          primaryParsed &&
+          !primaryParsed.isUnreadable &&
+          primaryParsed.extractedFieldCount > 0 &&
+          primaryPassDiag.winningRotationAngle !== null
+            ? primaryPassDiag.winningRotationAngle
+            : null;
+        const secondaryStartedAt = Date.now();
+        try {
+          const secondaryParsed = await passRunner({
+            imageBuffer: imgBuffer,
+            preprocessed,
+            assets: secondaryAssets,
+            documentType: params.documentType,
+            side,
+            documentCountry: params.documentCountry,
+            timeoutBudgetMs: effectiveUrduBudgetMs,
+            lockedRotationAngle
+          });
+          const secondaryPassDiag: OcrPassExecutionDiagnostic = {
+            ...secondaryParsed.passDiagnostic,
+            executed: true,
+            status:
+              secondaryParsed.passDiagnostic.status ??
+              (secondaryParsed.isUnreadable ? 'UNREADABLE' : 'SUCCESS'),
+            durationMs:
+              secondaryParsed.passDiagnostic.durationMs ??
+              Math.max(0, Math.round(Date.now() - secondaryStartedAt)),
+            budgetMs: secondaryParsed.passDiagnostic.budgetMs ?? Math.floor(effectiveUrduBudgetMs)
+          };
+
+          if (primaryParsed) {
+            const mergedParsed = mergeBilingualSideResults(primaryParsed, secondaryParsed, {
+              documentType: params.documentType,
+              documentCountry: params.documentCountry,
+              side
+            });
+            return {
+              ok: true,
+              parsed: mergedParsed,
+              diagnostics: makeDiag(
+                mergedParsed,
+                'EXECUTED_MERGED',
+                primaryHasUrd || secondaryIsUrd,
+                true,
+                secondaryPassDiag
+              )
+            };
+          }
+
+          // English timed out or errored, but Urdu succeeded within its own budget:
+          // preserve Urdu's valid fields and provenance honestly without inventing English fields.
+          return {
+            ok: true,
+            parsed: secondaryParsed,
+            diagnostics: makeDiag(
+              secondaryParsed,
+              'EXECUTED_MERGED',
+              primaryHasUrd || secondaryIsUrd,
+              false,
+              secondaryPassDiag
+            )
+          };
+        } catch (err) {
+          const isTimeout = err instanceof Error && err.message === 'OCR_TIMEOUT';
+          const secStatus: OcrSecondaryPassStatus = isTimeout ? 'FAILED_TIMEOUT' : 'FAILED_ERROR';
+          const secPassDiag: OcrPassExecutionDiagnostic = {
+            language: secondaryLangCode ?? 'urd',
+            executed: true,
+            status: isTimeout ? 'FAILED_TIMEOUT' : 'FAILED_ERROR',
+            durationMs: Math.max(0, Math.round(Date.now() - secondaryStartedAt)),
+            budgetMs: Math.floor(effectiveUrduBudgetMs),
+            winningPsm: null,
+            winningRotationAngle: null
+          };
+
+          if (primaryParsed) {
+            // Valid English results are preserved when Urdu times out or errors.
+            return {
+              ok: true,
+              parsed: primaryParsed,
+              diagnostics: makeDiag(
+                primaryParsed,
+                secStatus,
+                primaryHasUrd || secondaryIsUrd,
+                false,
+                secPassDiag
+              )
+            };
+          }
+
+          return {
+            ok: false,
+            code: isTimeout || primaryError === 'TIMEOUT' ? 'OCR_TIMEOUT' : 'OCR_ERROR',
+            diagnostics: makeDiag(
+              null,
+              secStatus,
+              primaryHasUrd || secondaryIsUrd,
+              false,
+              secPassDiag,
+              'FAILED'
+            )
+          };
         }
       };
 
@@ -2771,7 +3473,15 @@ export function createLocalTesseractOcrExtractor(
         return {
           status: 'UNREADABLE',
           reason:
-            'The uploaded document image is invalid or exceeds the 5 MB limit. Please upload a valid, clear image.'
+            'The uploaded document image is invalid or exceeds the 5 MB limit. Please upload a valid, clear image.',
+          diagnostics: buildDocumentDiagnostics({
+            ocrProfileId: expectedProfileId,
+            primaryLanguage: primaryLangCode,
+            secondaryLanguage: secondaryLangCode,
+            permanentExpiryAllowed,
+            fallbackSecondaryStatus: secondaryAssets ? 'FAILED_ERROR' : missingSecondaryStatus,
+            fallbackFieldCode: 'UNREADABLE'
+          })
         };
       }
 
@@ -2785,23 +3495,39 @@ export function createLocalTesseractOcrExtractor(
           let primarySideResult: OcrSideExtractionResult;
           let frontParsed: ParsedIdentityOcrOutput | null = null;
           try {
-            frontParsed = await runSideWithOptionalSecondary(
+            const frontOutcome = await runSideWithOptionalSecondary(
               params.frontOrDataPage,
               primarySide
             );
-            primarySideResult = frontParsed.isUnreadable
-              ? {
-                  side: primarySide,
-                  status: 'UNREADABLE',
-                  result: frontParsed.normalizedResult,
-                  reason:
-                    'The uploaded document image appears unreadable or blurry. Please upload a clearer, well-lit image showing all printed text.'
-                }
-              : {
-                  side: primarySide,
-                  status: 'EXTRACTED',
-                  result: frontParsed.normalizedResult
-                };
+            if (!frontOutcome.ok) {
+              primarySideResult = {
+                side: primarySide,
+                status: 'FAILED',
+                result: null,
+                reason:
+                  frontOutcome.code === 'OCR_TIMEOUT'
+                    ? 'Local OCR timed out while processing the document. Please try resubmitting clearer images.'
+                    : 'Local OCR processing failed. Please try resubmitting clearer document images.',
+                diagnostics: frontOutcome.diagnostics
+              };
+            } else {
+              frontParsed = frontOutcome.parsed;
+              primarySideResult = frontParsed.isUnreadable
+                ? {
+                    side: primarySide,
+                    status: 'UNREADABLE',
+                    result: frontParsed.normalizedResult,
+                    reason:
+                      'The uploaded document image appears unreadable or blurry. Please upload a clearer, well-lit image showing all printed text.',
+                    diagnostics: frontOutcome.diagnostics
+                  }
+                : {
+                    side: primarySide,
+                    status: 'EXTRACTED',
+                    result: frontParsed.normalizedResult,
+                    diagnostics: frontOutcome.diagnostics
+                  };
+            }
           } catch (err) {
             const code = err instanceof Error ? err.message : '';
             primarySideResult =
@@ -2811,14 +3537,16 @@ export function createLocalTesseractOcrExtractor(
                     status: 'FAILED',
                     result: null,
                     reason:
-                      'Local OCR timed out while processing the document. Please try resubmitting clearer images.'
+                      'Local OCR timed out while processing the document. Please try resubmitting clearer images.',
+                    diagnostics: buildFallbackSideDiag(primarySide, 'FAILED', 'FAILED_TIMEOUT')
                   }
                 : {
                     side: primarySide,
                     status: 'UNREADABLE',
                     result: null,
                     reason:
-                      'The uploaded document image could not be decoded for OCR. Please upload a clearer JPEG, PNG, or WebP image.'
+                      'The uploaded document image could not be decoded for OCR. Please upload a clearer JPEG, PNG, or WebP image.',
+                    diagnostics: buildFallbackSideDiag(primarySide, 'UNREADABLE', 'UNREADABLE')
                   };
           }
 
@@ -2839,27 +3567,44 @@ export function createLocalTesseractOcrExtractor(
                 status: 'UNREADABLE',
                 result: null,
                 reason:
-                  'The uploaded back document image is invalid or exceeds the 5 MB limit. Please upload a valid, clear image.'
+                  'The uploaded back document image is invalid or exceeds the 5 MB limit. Please upload a valid, clear image.',
+                diagnostics: buildFallbackSideDiag('back', 'UNREADABLE', 'UNREADABLE')
               };
             } else {
               try {
-                backParsed = await runSideWithOptionalSecondary(
+                const backOutcome = await runSideWithOptionalSecondary(
                   params.backImage,
                   'back'
                 );
-                backSideResult = backParsed.isUnreadable
-                  ? {
-                      side: 'back',
-                      status: 'UNREADABLE',
-                      result: backParsed.normalizedResult,
-                      reason:
-                        'The uploaded back document image appears unreadable or blurry. Please upload a clearer, well-lit image showing all printed text.'
-                    }
-                  : {
-                      side: 'back',
-                      status: 'EXTRACTED',
-                      result: backParsed.normalizedResult
-                    };
+                if (!backOutcome.ok) {
+                  backSideResult = {
+                    side: 'back',
+                    status: 'FAILED',
+                    result: null,
+                    reason:
+                      backOutcome.code === 'OCR_TIMEOUT'
+                        ? 'Local OCR timed out while processing the back document image. Please try resubmitting clearer images.'
+                        : 'Local OCR processing failed while processing the back document image. Please try resubmitting clearer images.',
+                    diagnostics: backOutcome.diagnostics
+                  };
+                } else {
+                  backParsed = backOutcome.parsed;
+                  backSideResult = backParsed.isUnreadable
+                    ? {
+                        side: 'back',
+                        status: 'UNREADABLE',
+                        result: backParsed.normalizedResult,
+                        reason:
+                          'The uploaded back document image appears unreadable or blurry. Please upload a clearer, well-lit image showing all printed text.',
+                        diagnostics: backOutcome.diagnostics
+                      }
+                    : {
+                        side: 'back',
+                        status: 'EXTRACTED',
+                        result: backParsed.normalizedResult,
+                        diagnostics: backOutcome.diagnostics
+                      };
+                }
               } catch (err) {
                 const code = err instanceof Error ? err.message : '';
                 backSideResult =
@@ -2869,14 +3614,16 @@ export function createLocalTesseractOcrExtractor(
                         status: 'FAILED',
                         result: null,
                         reason:
-                          'Local OCR timed out while processing the back document image. Please try resubmitting clearer images.'
+                          'Local OCR timed out while processing the back document image. Please try resubmitting clearer images.',
+                        diagnostics: buildFallbackSideDiag('back', 'FAILED', 'FAILED_TIMEOUT')
                       }
                     : {
                         side: 'back',
                         status: 'UNREADABLE',
                         result: null,
                         reason:
-                          'The uploaded back document image could not be decoded for OCR. Please upload a clearer JPEG, PNG, or WebP image.'
+                          'The uploaded back document image could not be decoded for OCR. Please upload a clearer JPEG, PNG, or WebP image.',
+                        diagnostics: buildFallbackSideDiag('back', 'UNREADABLE', 'UNREADABLE')
                       };
               }
             }
@@ -2886,18 +3633,28 @@ export function createLocalTesseractOcrExtractor(
             ? { primary: primarySideResult, back: backSideResult }
             : { primary: primarySideResult };
 
+          const documentDiagnostics = buildDocumentDiagnostics({
+            ocrProfileId:
+              primarySideResult.diagnostics?.ocrProfileId ?? expectedProfileId,
+            primaryLanguage: primaryLangCode,
+            secondaryLanguage: secondaryLangCode,
+            permanentExpiryAllowed,
+            primarySide: primarySideResult.diagnostics,
+            backSide: backSideResult?.diagnostics
+          });
+
           const toNonExtractedResult = (
             sideResult: OcrSideExtractionResult,
             fallbackReason: string
           ): LocalOcrResult => {
             const reason = sideResult.reason ?? fallbackReason;
             if (sideResult.status === 'FAILED') {
-              return { status: 'FAILED', reason, sides };
+              return { status: 'FAILED', reason, sides, diagnostics: documentDiagnostics };
             }
             if (sideResult.status === 'UNAVAILABLE') {
-              return { status: 'UNAVAILABLE', reason, sides };
+              return { status: 'UNAVAILABLE', reason, sides, diagnostics: documentDiagnostics };
             }
-            return { status: 'UNREADABLE', reason, sides };
+            return { status: 'UNREADABLE', reason, sides, diagnostics: documentDiagnostics };
           };
 
           // Never mask an unreadable or failed primary front/data page.
@@ -2935,21 +3692,32 @@ export function createLocalTesseractOcrExtractor(
             engine: LOCAL_OCR_ENGINE_NAME,
             fields: mergedFields,
             provenance: mergedProvenance,
-            sides
+            sides,
+            diagnostics: documentDiagnostics
           };
         });
       } catch (err) {
+        const fallbackDiagnostics = buildDocumentDiagnostics({
+          ocrProfileId: expectedProfileId,
+          primaryLanguage: primaryLangCode,
+          secondaryLanguage: secondaryLangCode,
+          permanentExpiryAllowed,
+          fallbackSecondaryStatus: secondaryAssets ? 'FAILED_ERROR' : missingSecondaryStatus,
+          fallbackFieldCode: 'MISSING'
+        });
         if (err instanceof Error && err.message === 'OCR_QUEUE_FULL') {
           return {
             status: 'UNAVAILABLE',
             reason:
-              'Local OCR service is temporarily busy. Please try resubmitting in a few moments.'
+              'Local OCR service is temporarily busy. Please try resubmitting in a few moments.',
+            diagnostics: fallbackDiagnostics
           };
         }
         return {
           status: 'FAILED',
           reason:
-            'Local OCR processing failed. Please try resubmitting clearer document images.'
+            'Local OCR processing failed. Please try resubmitting clearer document images.',
+          diagnostics: fallbackDiagnostics
         };
       }
     }

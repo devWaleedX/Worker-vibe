@@ -286,7 +286,7 @@ async function runTests() {
       insertCheck('idver-pass', 'legacy-stale-pass', 0, checkName, 'PROVIDER_NOT_CONFIGURED', 'ADVISORY', 'External paid verification provider is not configured. Manual Admin review is required.');
     }
 
-    // Case 3: Legacy PENDING_REVIEW with expired check at resubmission_count = 5 -> REJECTED
+    // Case 3: Legacy PENDING_REVIEW with expired check at resubmission_count = 5 -> RESUBMISSION_REQUIRED (cap removed)
     const hash3 = idvMod.hashDocumentNumber(TEST_HMAC_SECRET, 'PK', 'NATIONAL_ID', '6110144455563');
     seedPaidWorker('legacy-exhausted', 'PENDING_REVIEW');
     db.run(
@@ -418,7 +418,7 @@ async function runTests() {
     const resub = statusRes.json?.resubmission as Record<string, unknown>;
     assert.equal(resub.canResubmit, true);
     assert.equal(resub.resubmissionCount, 0, 'Migration must NOT consume a resubmission attempt');
-    assert.equal(resub.remainingAttempts, 5);
+    assert.equal(resub.remainingAttempts, null);
     assert.equal((statusRes.json?.documents as unknown[]).length, 3, 'Uploaded documents must be preserved');
     assert.equal((statusRes.json?.history as unknown[]).length, 1, 'Historical submission must be preserved');
     const hist0 = (statusRes.json?.history as Array<Record<string, unknown>>)[0];
@@ -476,7 +476,7 @@ async function runTests() {
       db,
       `SELECT status, resubmission_count FROM identity_verifications WHERE id = 'idver-exh'`
     );
-    assert.equal(exhaustedRow?.status, 'REJECTED');
+    assert.equal(exhaustedRow?.status, 'RESUBMISSION_REQUIRED');
     assert.equal(exhaustedRow?.resubmission_count, 5);
 
     const emptyRow = dbMod.queryOne<{ status: string; resubmission_count: number }>(
@@ -553,7 +553,7 @@ async function runTests() {
     assert.equal(resubmitRes.json?.submissionNumber, 1);
     const afterResub = resubmitRes.json?.resubmission as Record<string, unknown>;
     assert.equal(afterResub.resubmissionCount, 1);
-    assert.equal(afterResub.remainingAttempts, 4);
+    assert.equal(afterResub.remainingAttempts, null);
 
     const checksAfter = resubmitRes.json?.checks as Array<{ check: string; outcome: string }>;
     for (const p of idvMod.PAID_PROVIDER_CHECK_NAMES) {

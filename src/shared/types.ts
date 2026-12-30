@@ -365,7 +365,7 @@ export type IdentityDocumentMimeType =
   | 'image/png'
   | 'image/webp';
 
-export const IDENTITY_MAX_RESUBMISSIONS = 5 as const;
+export const IDENTITY_MAX_RESUBMISSIONS: number | null = null;
 
 export const ONBOARDING_DEADLINE_DAYS = 30 as const;
 
@@ -385,7 +385,7 @@ export interface IdentityVerification {
   documentCountry: string;
   documentNumberLast4: string;
   resubmissionCount: number;
-  maxResubmissions: number;
+  maxResubmissions: number | null;
   reviewReason: string | null;
   reviewedBy: string | null;
   reviewedAt: string | null;
@@ -445,16 +445,16 @@ export function requiresDocumentBackImage(documentType: IdentityDocumentType): b
 
 /**
  * Approved identity verifications can never be reset through ordinary resubmission.
- * Resubmission is allowed only for REJECTED or RESUBMISSION_REQUIRED up to maxResubmissions (5).
+ * Resubmission is allowed only for REJECTED or RESUBMISSION_REQUIRED (no upper attempt cap).
  */
 export function canResubmitIdentityVerification(
   status: IdentityVerificationStatus,
   resubmissionCount: number,
-  maxResubmissions: number = IDENTITY_MAX_RESUBMISSIONS
+  _maxResubmissions: number | null = IDENTITY_MAX_RESUBMISSIONS
 ): boolean {
   if (status === 'APPROVED') return false;
   if (status !== 'REJECTED' && status !== 'RESUBMISSION_REQUIRED') return false;
-  return resubmissionCount >= 0 && resubmissionCount < maxResubmissions;
+  return resubmissionCount >= 0;
 }
 
 /**

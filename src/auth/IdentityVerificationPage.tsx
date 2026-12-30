@@ -616,8 +616,8 @@ export function IdentityVerificationPage() {
   const resubmission = statusData?.resubmission ?? {
     canResubmit: false,
     resubmissionCount: 0,
-    maxResubmissions: 5,
-    remainingAttempts: 5
+    maxResubmissions: null,
+    remainingAttempts: null
   };
   const statusMeta = getIdentityStatusMeta(effectiveStatus, resubmission.remainingAttempts);
   const deadline = statusData?.deadline;
@@ -907,7 +907,9 @@ export function IdentityVerificationPage() {
                         Status: {statusMeta.label}
                         <span className="mx-2 opacity-40" aria-hidden="true">·</span>
                         <span className="font-mono tabular-nums">
-                          {resubmission.remainingAttempts} of {resubmission.maxResubmissions} resubmissions left
+                          {resubmission.maxResubmissions === null || resubmission.remainingAttempts === null
+                            ? `${resubmission.resubmissionCount} ${resubmission.resubmissionCount === 1 ? 'resubmission' : 'resubmissions'} used`
+                            : `${resubmission.remainingAttempts} of ${resubmission.maxResubmissions} resubmissions left`}
                         </span>
                       </p>
                       <h2 className="mt-1 font-display text-lg font-bold leading-snug">
@@ -1447,8 +1449,9 @@ export function IdentityVerificationPage() {
                       <span>Submission History</span>
                     </h2>
                     <p className="mt-0.5 text-xs text-slate-500 tabular-nums">
-                      Resubmissions used: {resubmission.resubmissionCount} of{' '}
-                      {resubmission.maxResubmissions} · Remaining: {resubmission.remainingAttempts}
+                      {resubmission.maxResubmissions === null || resubmission.remainingAttempts === null
+                        ? `Resubmissions used: ${resubmission.resubmissionCount}`
+                        : `Resubmissions used: ${resubmission.resubmissionCount} of ${resubmission.maxResubmissions} · Remaining: ${resubmission.remainingAttempts}`}
                     </p>
                   </div>
                   <button

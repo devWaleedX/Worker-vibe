@@ -372,15 +372,20 @@ async function runTests() {
   assert.equal(getIdentityStatusMeta('PENDING_REVIEW').label, 'Pending review');
   assert.equal(getIdentityStatusMeta('APPROVED').label, 'Approved');
   assert.equal(getIdentityStatusMeta('REJECTED', 2).label, 'Rejected');
+  assert.match(getIdentityStatusMeta('RESUBMISSION_REQUIRED', null).nextAction, /resubmit/i);
   assert.match(getIdentityStatusMeta('RESUBMISSION_REQUIRED', 3).nextAction, /3 resubmission attempts/);
   assert.match(getIdentityStatusMeta('RESUBMISSION_REQUIRED', 1).nextAction, /1 resubmission attempt\b/);
-  assert.match(getIdentityStatusMeta('RESUBMISSION_REQUIRED', 0).nextAction, /No resubmission attempts remain/);
+  assert.match(getIdentityStatusMeta('RESUBMISSION_REQUIRED', 0).nextAction, /resubmit/i);
+  assert.match(getIdentityStatusMeta('REJECTED', null).nextAction, /submit updated documents/i);
 
   assert.equal(isIdentityEditable('NOT_STARTED'), true);
   assert.equal(isIdentityEditable('PENDING_REVIEW'), false);
   assert.equal(isIdentityEditable('APPROVED'), false);
+  assert.equal(isIdentityEditable('RESUBMISSION_REQUIRED', { canResubmit: true, remainingAttempts: null }), true);
+  assert.equal(isIdentityEditable('RESUBMISSION_REQUIRED', { canResubmit: false, remainingAttempts: null }), false);
   assert.equal(isIdentityEditable('RESUBMISSION_REQUIRED', { canResubmit: true, remainingAttempts: 2 }), true);
   assert.equal(isIdentityEditable('RESUBMISSION_REQUIRED', { canResubmit: false, remainingAttempts: 0 }), false);
+  assert.equal(isIdentityEditable('REJECTED', { canResubmit: true, remainingAttempts: null }), true);
   assert.equal(isIdentityEditable('REJECTED', { canResubmit: true, remainingAttempts: 1 }), true);
   assert.equal(isIdentityEditable('REJECTED', null), false);
 
@@ -403,7 +408,7 @@ async function runTests() {
     'An account already exists with this CNIC. You cannot create another Worker account using the same CNIC. Please sign in to your existing account or recover your account access.'
   );
   assert.match(getFriendlyIdentityError('REGISTRATION_FEE_PAYMENT_REQUIRED'), /Demo confirmation does not qualify/i);
-  assert.match(getFriendlyIdentityError('RESUBMISSION_LIMIT_REACHED'), /5/);
+  assert.match(getFriendlyIdentityError('RESUBMISSION_LIMIT_REACHED'), /unavailable/i);
   assert.match(getFriendlyIdentityError('FILE_TOO_LARGE'), /5 MB/);
   assert.match(getFriendlyIdentityError('AUTH_REQUIRED'), /session has expired/i);
 

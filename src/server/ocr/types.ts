@@ -47,6 +47,7 @@ export interface ExtractedFieldProvenance<T> {
   source: OcrFieldSource;
   confidence: number | null; // 0..1 when available
   side: OcrImageSide;
+  language?: string; // Short OCR language code (e.g. 'eng', 'urd'); never raw text
   checkDigitValidated?: boolean;
 }
 
@@ -85,9 +86,7 @@ export interface NormalizedIdentityOcrResult {
     nationality: ExtractedFieldProvenance<string>;
     sex: ExtractedFieldProvenance<'M' | 'F' | 'X'>;
   }>;
-  conflictingFields?: Array<
-    'legalFullName' | 'dateOfBirth' | 'documentNumber' | 'expiryDate' | 'documentCountry'
-  >;
+  conflictingFields?: Array<OcrConflictableFieldName>;
   detectedMrzFormat?: OcrMrzFormat | null;
   mrzStatus?: 'VALID' | 'INVALID' | 'NOT_FOUND';
   permanentDocument?: boolean;
@@ -96,6 +95,122 @@ export interface NormalizedIdentityOcrResult {
 }
 
 export type OcrSideExtractionStatus = 'EXTRACTED' | 'UNREADABLE' | 'UNAVAILABLE' | 'FAILED';
+
+export type OcrPassStatus =
+  | 'SUCCESS'
+  | 'UNREADABLE'
+  | 'FAILED_TIMEOUT'
+  | 'FAILED_ERROR'
+  | 'SKIPPED_NO_PROFILE'
+  | 'SKIPPED_PACK_MISSING'
+  | 'SKIPPED_LOW_BUDGET';
+
+export type OcrSecondaryPassStatus =
+  | 'EXECUTED_MERGED'
+  | 'SKIPPED_LOW_BUDGET'
+  | 'SKIPPED_NO_PROFILE'
+  | 'SKIPPED_PACK_MISSING'
+  | 'DISCARDED_NO_URDU_MARKERS'
+  | 'FAILED_TIMEOUT'
+  | 'FAILED_ERROR';
+
+export type OcrFieldDiagnosticCode =
+  | 'FOUND'
+  | 'MISSING'
+  | 'LOW_CONFIDENCE'
+  | 'PARSE_REJECTED'
+  | 'INTRA_SIDE_CONFLICT'
+  | 'CROSS_SCRIPT_CONFLICT'
+  | 'UNREADABLE';
+
+export type OcrDiagnosticFieldName =
+  | 'legalFullName'
+  | 'dateOfBirth'
+  | 'issueDate'
+  | 'documentNumber'
+  | 'expiryDate'
+  | 'documentCountry';
+
+export type OcrConflictableFieldName =
+  | 'legalFullName'
+  | 'dateOfBirth'
+  | 'issueDate'
+  | 'documentNumber'
+  | 'expiryDate'
+  | 'documentCountry';
+
+export type OcrFieldDiagnosticsMap = Record<OcrDiagnosticFieldName, OcrFieldDiagnosticCode>;
+
+export type OcrDiagnosticRotationAngle = 0 | 90 | 180 | 270;
+
+/**
+ * Privacy-safe execution summary for a single OCR language worker pass.
+ * Never contains raw OCR text, recognized words, or extracted field values.
+ */
+export interface OcrPassExecutionDiagnostic {
+  language: string;
+  executed: boolean;
+  status?: OcrPassStatus;
+  durationMs: number | null;
+  budgetMs?: number | null;
+  winningPsm: string | null;
+  winningRotationAngle: OcrDiagnosticRotationAngle | null;
+  recognizedUrduMarkers?: boolean;
+}
+
+/**
+ * Privacy-safe diagnostic metadata for one document image side.
+ * Strictly limited to status codes, language codes, profile IDs, timings, and enum outcomes.
+ */
+export interface OcrSideDiagnostics {
+  side: OcrImageSide;
+  status: OcrSideExtractionStatus;
+  ocrProfileId: string;
+  primaryLanguage: string | null;
+  secondaryLanguage: string | null;
+  englishExecuted: boolean;
+  urduExecuted: boolean;
+  merged?: boolean;
+  secondaryPassStatus: OcrSecondaryPassStatus;
+  primaryPass: OcrPassExecutionDiagnostic;
+  secondaryPass: OcrPassExecutionDiagnostic | null;
+  fieldOutcomes: OcrFieldDiagnosticsMap;
+  conflictingFields: OcrConflictableFieldName[];
+  lifetimeMarkerDetected: boolean;
+  englishDurationMs?: number | null;
+  urduDurationMs?: number | null;
+  totalDurationMs: number | null;
+}
+
+/**
+ * Privacy-safe document-level OCR diagnostic record safe for owner-scoped persistence.
+ * Never stores raw OCR text, names, dates of birth, document numbers, or image data.
+ */
+export interface OcrDocumentDiagnostics {
+  schemaVersion: 1;
+  ocrProfileId: string;
+  primaryLanguage: string | null;
+  secondaryLanguage: string | null;
+  englishExecuted: boolean;
+  urduExecuted: boolean;
+  merged?: boolean;
+  englishStatus?: OcrPassStatus | null;
+  urduStatus?: OcrPassStatus | null;
+  secondaryPassStatus: OcrSecondaryPassStatus;
+  permanentExpiryAllowed: boolean;
+  lifetimeMarkerDetected: boolean;
+  frontStatus: OcrSideExtractionStatus | null;
+  backStatus: OcrSideExtractionStatus | null;
+  conflictingFields: OcrConflictableFieldName[];
+  fieldOutcomes: OcrFieldDiagnosticsMap;
+  englishDurationMs?: number | null;
+  urduDurationMs?: number | null;
+  totalDurationMs?: number | null;
+  sides: {
+    primary?: OcrSideDiagnostics;
+    back?: OcrSideDiagnostics;
+  };
+}
 
 /**
  * Independent per-image OCR result retained in memory without raw OCR text.
@@ -106,6 +221,7 @@ export interface OcrSideExtractionResult {
   status: OcrSideExtractionStatus;
   result: NormalizedIdentityOcrResult | null;
   reason?: string;
+  diagnostics?: OcrSideDiagnostics;
 }
 
 /**

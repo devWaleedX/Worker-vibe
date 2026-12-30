@@ -15,6 +15,7 @@ const origSecret = process.env.DEV_TEST_RESET_SECRET;
 const origAllowlist = process.env.DEV_TEST_ACCOUNT_EMAILS;
 const origEncKey = process.env.IDENTITY_DOCUMENTS_ENCRYPTION_KEY;
 const origStorageDir = process.env.IDENTITY_STORAGE_DIR;
+const origHmacSecret = process.env.IDENTITY_DOCUMENT_HMAC_SECRET;
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wv-acct-del-cleanup-'));
 fs.symlinkSync(path.join(origCwd, 'node_modules'), path.join(tmpDir, 'node_modules'), 'dir');
@@ -27,6 +28,7 @@ const TEST_STORAGE_DIR = path.join(tmpDir, 'private_storage', 'identity');
 process.env.DEV_TEST_RESET_SECRET = TEST_DEV_SECRET;
 process.env.IDENTITY_DOCUMENTS_ENCRYPTION_KEY = TEST_ENC_KEY.toString('hex');
 process.env.IDENTITY_STORAGE_DIR = TEST_STORAGE_DIR;
+process.env.IDENTITY_DOCUMENT_HMAC_SECRET = 'test-hmac-secret-acct-del-reuse-2026-xyz';
 
 function extractRawToken(text: string): string {
   const match = text.match(/\/verify-email\?token=([A-Za-z0-9_-]+)/);
@@ -59,6 +61,7 @@ async function runTests() {
     const resetMod = await import('../src/server/devTestReset.ts');
     const storageMod = await import('../src/server/identityStorage.ts');
     const cleanupMod = await import('../src/server/identityAccountCleanup.ts');
+    const idvMod = await import('../src/server/identityVerification.ts');
 
     const db = await dbMod.getDb();
     const realStorage = storageMod.createLocalEncryptedIdentityStorage({
@@ -279,14 +282,42 @@ async function runTests() {
     // Simulate a second user row referencing sharedHash in identity_verifications (bypassing unique index via non-matching hash test table not possible due to unique index on document_number_hash, so test via deleteUserIdentityDatabaseRecordsTx unit check with orphan survivor registry row below)
     dbMod.persistDb();
 
+    // Seed a stale orphaned RETAINED_AFTER_DELETION entry (simulating a test account deleted earlier
+    // before dev-only cleanup existed) — must be counted in preview and pruned by TEMP delete.
+    const staleRetainedCnic = '35202-7654321-9';
+    const staleRetainedHash = idvMod.hashDocumentNumber(
+      process.env.IDENTITY_DOCUMENT_HMAC_SECRET!,
+      'PK',
+      'NATIONAL_ID',
+      staleRetainedCnic.replace(/-/g, '')
+    );
+    dbMod.runStmt(
+      db,
+      `INSERT INTO identity_document_registry (
+        id, document_number_hash, document_type, document_country,
+        owner_user_id, status, first_registered_at, last_seen_at
+      ) VALUES ('reg_stale_retained', ?, 'NATIONAL_ID', 'PK', NULL, 'RETAINED_AFTER_DELETION', ?, ?)`,
+      [staleRetainedHash, new Date().toISOString(), new Date().toISOString()]
+    );
+    // Also defensively insert a RETAINED_AFTER_DELETION row that shares survivor's hash (referenced in identity_verifications)
+    // to prove orphan pruning NEVER deletes a hash still referenced by an active identity_verifications row.
+    dbMod.runStmt(
+      db,
+      `UPDATE identity_document_registry SET owner_user_id = NULL, status = 'RETAINED_AFTER_DELETION' WHERE document_number_hash = ?`,
+      [survivorHash]
+    );
+    dbMod.persistDb();
+
     // -------------------------------------------------------------------------
     // 1. TEMP Dev Delete All button: previews identity counts, deletes ALL
-    //    identity DB rows + exclusive registry + encrypted files (even WITHOUT
-    //    IDENTITY_DOCUMENTS_ENCRYPTION_KEY in env!), leaves survivor untouched.
+    //    identity DB rows + exclusive registry + stale orphaned RETAINED_AFTER_DELETION
+    //    rows + encrypted files (even WITHOUT IDENTITY_DOCUMENTS_ENCRYPTION_KEY in env!),
+    //    leaves survivor & referenced registry rows untouched.
     // -------------------------------------------------------------------------
     process.env.DEV_TEST_ACCOUNT_EMAILS = 'dev-del@example.test,shared-del@example.test';
     const preview = await reqJson(`${baseUrl}/api/dev/test-accounts/preview`, 'POST', {}, devHeaders);
     assert.equal(preview.status, 200);
+    assert.equal(preview.json.orphanedRetainedRegistryCount, 1);
     const eligibleList = preview.json.eligibleAccounts as Array<{
       id: string;
       dependentCounts: Record<string, number>;
@@ -317,6 +348,7 @@ async function runTests() {
       );
       assert.equal(delDevRes.status, 200);
       assert.equal(delDevRes.json.success, true);
+      assert.equal(delDevRes.json.prunedOrphanedRegistryRows, 1);
       assert.equal(delDevRes.json.storageCleanupComplete, true);
       assert.equal(delDevRes.json.deletedIdentityFiles, 3);
       assert.equal(delDevRes.json.failedStorageDeletions, 0);
@@ -354,6 +386,22 @@ async function runTests() {
       dbMod.queryOne(db, `SELECT id FROM identity_document_registry WHERE document_number_hash = ?`, [sharedHash]),
       null
     );
+    assert.equal(
+      dbMod.queryOne(db, `SELECT id FROM identity_document_registry WHERE document_number_hash = ?`, [staleRetainedHash]),
+      null,
+      'Stale orphaned RETAINED_AFTER_DELETION registry row must be pruned by TEMP delete'
+    );
+    assert.ok(
+      dbMod.queryOne(db, `SELECT id FROM identity_document_registry WHERE document_number_hash = ?`, [survivorHash]),
+      'Registry row still referenced by an active identity_verifications row must NEVER be pruned'
+    );
+    // Restore survivor registry row back to ACTIVE for remaining checks
+    dbMod.runStmt(
+      db,
+      `UPDATE identity_document_registry SET owner_user_id = ?, status = 'ACTIVE' WHERE document_number_hash = ?`,
+      [survivor.userId, survivorHash]
+    );
+    dbMod.persistDb();
     for (const key of devBundle.storedKeys) {
       assert.equal(await realStorage.exists(key), false, `Encrypted file ${key} must be deleted`);
     }
@@ -413,10 +461,17 @@ async function runTests() {
         `${tbl} must be deleted for self-deleted account`
       );
     }
-    assert.equal(
-      dbMod.queryOne(db, `SELECT id FROM identity_document_registry WHERE document_number_hash = ?`, [selfHash]),
-      null
+    const retainedSelfReg = dbMod.queryOne<{ owner_user_id: string | null; status: string }>(
+      db,
+      `SELECT owner_user_id, status FROM identity_document_registry WHERE document_number_hash = ?`,
+      [selfHash]
     );
+    assert.ok(
+      retainedSelfReg,
+      'Self-service DELETE /api/applicant/account must preserve production retained-hash policy'
+    );
+    assert.equal(retainedSelfReg.owner_user_id, null);
+    assert.equal(retainedSelfReg.status, 'RETAINED_AFTER_DELETION');
     for (const key of selfBundle.storedKeys) {
       assert.equal(await realStorage.exists(key), false, `Self-deleted file ${key} must be deleted`);
     }
@@ -483,6 +538,214 @@ async function runTests() {
     });
     assert.equal(sharedGuardRes.skippedReferencedFiles, 1);
     assert.equal(await realStorage.exists(survivorBundle.storedKeys[0]), true);
+
+    // -------------------------------------------------------------------------
+    // 3b. End-to-end CNIC reuse after TEMP deletion, active duplicate blocking,
+    //     production 404 protection, and self-delete reuse blocking.
+    // -------------------------------------------------------------------------
+    const reuseA = await registerAndLoginWorker('reuse-a@example.test', 'Reuse Worker A');
+    const reuseB = await registerAndLoginWorker('reuse-b@example.test', 'Reuse Worker B');
+    const reuseC = await registerAndLoginWorker('reuse-c@example.test', 'Reuse Worker C');
+    const markEligiblePaid = (uid: string) => {
+      dbMod.runStmt(
+        db,
+        `UPDATE users
+         SET phone_verified = 1,
+             registration_fee_status = 'PAID',
+             registration_fee_mode = 'LIVE',
+             onboarding_status = 'IDENTITY_VERIFICATION_PENDING'
+         WHERE id = ?`,
+        [uid]
+      );
+    };
+    markEligiblePaid(reuseA.userId);
+    markEligiblePaid(reuseB.userId);
+    markEligiblePaid(reuseC.userId);
+    dbMod.persistDb();
+
+    const testCnic = '35202-1234567-1';
+    const testCnicHash = idvMod.hashDocumentNumber(
+      process.env.IDENTITY_DOCUMENT_HMAC_SECRET!,
+      'PK',
+      'NATIONAL_ID',
+      testCnic.replace(/-/g, '')
+    );
+
+    // Save draft CNIC for active account reuseA + register ACTIVE registry row
+    const draftA = idvMod.upsertWorkerIdentityDraft(
+      db,
+      reuseA.userId,
+      {
+        documentType: 'NATIONAL_ID',
+        legalFullName: 'Reuse Worker A',
+        dateOfBirth: '1991-03-10',
+        documentCountry: 'PK',
+        documentNumber: testCnic
+      },
+      { env: process.env }
+    );
+    assert.equal(draftA.ok, true);
+    dbMod.runStmt(
+      db,
+      `INSERT INTO identity_document_registry (
+        id, document_number_hash, document_type, document_country,
+        owner_user_id, status, first_registered_at, last_seen_at
+      ) VALUES ('reg_reuse_a', ?, 'NATIONAL_ID', 'PK', ?, 'ACTIVE', ?, ?)`,
+      [testCnicHash, reuseA.userId, new Date().toISOString(), new Date().toISOString()]
+    );
+    dbMod.persistDb();
+
+    // Active account's CNIC cannot be reused by reuseB
+    const dupWhileActive = idvMod.upsertWorkerIdentityDraft(
+      db,
+      reuseB.userId,
+      {
+        documentType: 'NATIONAL_ID',
+        legalFullName: 'Reuse Worker B',
+        dateOfBirth: '1992-04-11',
+        documentCountry: 'PK',
+        documentNumber: testCnic
+      },
+      { env: process.env }
+    );
+    assert.equal(dupWhileActive.ok, false);
+    if (!dupWhileActive.ok) {
+      assert.equal(dupWhileActive.status, 409);
+      assert.equal(dupWhileActive.code, 'DUPLICATE_CNIC');
+    }
+
+    // Production router does NOT expose TEMP delete endpoint -> 404 & keeps retained hash
+    const savedEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    let prodServer: http.Server | null = null;
+    try {
+      const prodApp = express();
+      prodApp.use(express.json());
+      prodApp.use(cookieParser());
+      prodApp.use('/api', apiMod.createApiRouter());
+      prodServer = prodApp.listen(0, '127.0.0.1');
+      await new Promise<void>((r) => prodServer!.once('listening', r));
+      const prodBase = `http://127.0.0.1:${(prodServer.address() as { port: number }).port}`;
+      const prodRes = await reqJson(
+        `${prodBase}/api/dev/test-accounts/delete-all`,
+        'POST',
+        {
+          accountIds: [reuseA.userId],
+          confirmation: resetMod.DEV_RESET_CONFIRMATION_PHRASE
+        },
+        devHeaders
+      );
+      assert.equal(prodRes.status, 404);
+    } finally {
+      if (prodServer) await new Promise<void>((r) => prodServer!.close(() => r()));
+      process.env.NODE_ENV = savedEnv;
+    }
+
+    // TEMP delete removes reuseA + its CNIC registry row -> reuseC CAN now use the exact same CNIC!
+    // Also confirms self-delete's RETAINED_AFTER_DELETION orphan gets pruned only when TEMP delete runs.
+    process.env.DEV_TEST_ACCOUNT_EMAILS = 'reuse-a@example.test';
+    const delReuseA = await reqJson(
+      `${baseUrl}/api/dev/test-accounts/delete-all`,
+      'POST',
+      {
+        accountIds: [reuseA.userId],
+        confirmation: resetMod.DEV_RESET_CONFIRMATION_PHRASE
+      },
+      devHeaders
+    );
+    assert.equal(delReuseA.status, 200);
+    assert.equal(delReuseA.json.success, true);
+    assert.equal(
+      dbMod.queryOne(db, `SELECT id FROM identity_document_registry WHERE document_number_hash = ?`, [testCnicHash]),
+      null
+    );
+    // reuseA deleted, survivor & reuseB & reuseC untouched
+    assert.ok(dbMod.queryOne(db, `SELECT id FROM users WHERE id = ?`, [survivor.userId]));
+    assert.ok(dbMod.queryOne(db, `SELECT id FROM users WHERE id = ?`, [reuseB.userId]));
+    assert.ok(dbMod.queryOne(db, `SELECT id FROM users WHERE id = ?`, [reuseC.userId]));
+
+    // reuseC can now register the exact same CNIC
+    const draftC = idvMod.upsertWorkerIdentityDraft(
+      db,
+      reuseC.userId,
+      {
+        documentType: 'NATIONAL_ID',
+        legalFullName: 'Reuse Worker C',
+        dateOfBirth: '1993-05-12',
+        documentCountry: 'PK',
+        documentNumber: testCnic
+      },
+      { env: process.env }
+    );
+    assert.equal(draftC.ok, true);
+    if (draftC.ok) {
+      assert.equal(draftC.status, 201);
+    }
+
+    // Also prove self-delete blocks reuse of a real HMAC-hashed CNIC (production policy unchanged)
+    const prodSelfDelCnic = '35202-8888888-7';
+    const prodSelfDelUser = await registerAndLoginWorker('prod-self-del@example.test', 'Prod Self Del');
+    markEligiblePaid(prodSelfDelUser.userId);
+    const prodSelfHash = idvMod.hashDocumentNumber(
+      process.env.IDENTITY_DOCUMENT_HMAC_SECRET!,
+      'PK',
+      'NATIONAL_ID',
+      prodSelfDelCnic.replace(/-/g, '')
+    );
+    const prodDraft = idvMod.upsertWorkerIdentityDraft(
+      db,
+      prodSelfDelUser.userId,
+      {
+        documentType: 'NATIONAL_ID',
+        legalFullName: 'Prod Self Del',
+        dateOfBirth: '1990-02-02',
+        documentCountry: 'PK',
+        documentNumber: prodSelfDelCnic
+      },
+      { env: process.env }
+    );
+    assert.equal(prodDraft.ok, true);
+    dbMod.runStmt(
+      db,
+      `INSERT INTO identity_document_registry (
+        id, document_number_hash, document_type, document_country,
+        owner_user_id, status, first_registered_at, last_seen_at
+      ) VALUES ('reg_prod_self_del', ?, 'NATIONAL_ID', 'PK', ?, 'ACTIVE', ?, ?)`,
+      [prodSelfHash, prodSelfDelUser.userId, new Date().toISOString(), new Date().toISOString()]
+    );
+    dbMod.persistDb();
+
+    const prodSelfDelRes = await reqJson(`${baseUrl}/api/applicant/account`, 'DELETE', undefined, {
+      Cookie: prodSelfDelUser.cookie
+    });
+    assert.equal(prodSelfDelRes.status, 200);
+    const prodRetained = dbMod.queryOne<{ owner_user_id: string | null; status: string }>(
+      db,
+      `SELECT owner_user_id, status FROM identity_document_registry WHERE document_number_hash = ?`,
+      [prodSelfHash]
+    );
+    assert.ok(prodRetained);
+    assert.equal(prodRetained.owner_user_id, null);
+    assert.equal(prodRetained.status, 'RETAINED_AFTER_DELETION');
+
+    // Another active user MUST still be blocked from reusing the self-deleted user's CNIC
+    const dupAfterProdSelf = idvMod.upsertWorkerIdentityDraft(
+      db,
+      reuseB.userId,
+      {
+        documentType: 'NATIONAL_ID',
+        legalFullName: 'Reuse Worker B',
+        dateOfBirth: '1992-04-11',
+        documentCountry: 'PK',
+        documentNumber: prodSelfDelCnic
+      },
+      { env: process.env }
+    );
+    assert.equal(dupAfterProdSelf.ok, false);
+    if (!dupAfterProdSelf.ok) {
+      assert.equal(dupAfterProdSelf.status, 409);
+      assert.equal(dupAfterProdSelf.code, 'DUPLICATE_CNIC');
+    }
 
     // -------------------------------------------------------------------------
     // 4. Failed storage cleanup detection & safe retry recovery
@@ -600,6 +863,8 @@ async function runTests() {
     else process.env.IDENTITY_DOCUMENTS_ENCRYPTION_KEY = origEncKey;
     if (origStorageDir === undefined) delete process.env.IDENTITY_STORAGE_DIR;
     else process.env.IDENTITY_STORAGE_DIR = origStorageDir;
+    if (origHmacSecret === undefined) delete process.env.IDENTITY_DOCUMENT_HMAC_SECRET;
+    else process.env.IDENTITY_DOCUMENT_HMAC_SECRET = origHmacSecret;
     process.chdir(origCwd);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

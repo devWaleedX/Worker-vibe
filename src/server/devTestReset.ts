@@ -2,8 +2,10 @@ import crypto from 'node:crypto';
 import type { Database } from 'sql.js';
 import { queryAll, queryOne, runStmt } from './db.ts';
 import {
+  countOrphanedRetainedRegistryRecords,
   deleteUserIdentityDatabaseRecordsTx,
-  getUserIdentityDependentCounts
+  getUserIdentityDependentCounts,
+  pruneOrphanedRetainedRegistryRecordsTx
 } from './identityAccountCleanup.ts';
 import type { UserRole } from '../shared/types.ts';
 
@@ -82,6 +84,7 @@ export interface DevTestAccountsReport {
   confirmationPhrase: string;
   eligibleAccounts: DevTestAccountPreview[];
   excludedAccounts: DevExcludedAccountPreview[];
+  orphanedRetainedRegistryCount?: number;
 }
 
 export interface DevDeleteAllSuccess {
@@ -91,6 +94,7 @@ export interface DevDeleteAllSuccess {
   totalRowsDeleted: number;
   deletedSelf: boolean;
   queuedStorageKeys: string[];
+  prunedOrphanedRegistryRows: number;
 }
 
 export interface DevDeleteAllError {
@@ -341,7 +345,8 @@ export function inspectDevTestAccounts(
     allowlistConfigured: allowlist.size > 0,
     confirmationPhrase: DEV_RESET_CONFIRMATION_PHRASE,
     eligibleAccounts,
-    excludedAccounts
+    excludedAccounts,
+    orphanedRetainedRegistryCount: countOrphanedRetainedRegistryRecords(db)
   };
 }
 
@@ -411,7 +416,9 @@ export function deleteAllConfirmedTestAccounts(
       const nowIso = new Date().toISOString();
 
       for (const target of targets) {
-        const identityCleanup = deleteUserIdentityDatabaseRecordsTx(db, target.id, nowIso);
+        const identityCleanup = deleteUserIdentityDatabaseRecordsTx(db, target.id, nowIso, {
+          retainRegistryAfterDeletion: false
+        });
         for (const key of identityCleanup.storageKeys) {
           queuedStorageKeysSet.add(key);
         }
@@ -466,6 +473,15 @@ export function deleteAllConfirmedTestAccounts(
         totalRowsDeleted += 1;
       }
 
+      // Dev-only: also clear stale orphaned RETAINED_AFTER_DELETION registry entries
+      // left by previously deleted test accounts so CNICs can be reused in local dev testing.
+      const prunedOrphanedRegistryRows = pruneOrphanedRetainedRegistryRecordsTx(db);
+      if (prunedOrphanedRegistryRows > 0) {
+        deletedCounts.identity_document_registry =
+          (deletedCounts.identity_document_registry || 0) + prunedOrphanedRegistryRows;
+        totalRowsDeleted += prunedOrphanedRegistryRows;
+      }
+
       db.run('COMMIT;');
       if (persistFn) {
         persistFn();
@@ -477,7 +493,8 @@ export function deleteAllConfirmedTestAccounts(
         deletedCounts,
         totalRowsDeleted,
         deletedSelf: targets.some((t) => t.id === caller.id),
-        queuedStorageKeys: Array.from(queuedStorageKeysSet)
+        queuedStorageKeys: Array.from(queuedStorageKeysSet),
+        prunedOrphanedRegistryRows
       };
     } catch (err) {
       db.run('ROLLBACK;');

@@ -2220,6 +2220,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
           deletedCounts: result.deletedCounts,
           totalRowsDeleted: result.totalRowsDeleted,
           deletedSelf: result.deletedSelf,
+          prunedOrphanedRegistryRows: result.prunedOrphanedRegistryRows,
           storageCleanupComplete: storageCleanup.complete,
           deletedIdentityFiles: storageCleanup.deletedFiles,
           failedStorageDeletions: storageCleanup.failedFiles,

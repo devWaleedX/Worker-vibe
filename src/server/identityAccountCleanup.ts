@@ -157,19 +157,97 @@ export function getUserIdentityDependentCounts(
   return counts;
 }
 
+export interface DeleteUserIdentityDbOptions {
+  /**
+   * When true (default — used by production/self-service account deletion),
+   * exclusive `identity_document_registry` entries are left in place so
+   * `trg_users_retain_identity_hash` marks them `RETAINED_AFTER_DELETION`
+   * with `owner_user_id = NULL` to prevent post-deletion reuse.
+   * Only the development-only TEMP reset utility may pass `false`.
+   */
+  retainRegistryAfterDeletion?: boolean;
+}
+
+/**
+ * Counts stale `RETAINED_AFTER_DELETION` registry rows that have no owner and
+ * are not referenced by any row in `identity_verifications`.
+ */
+export function countOrphanedRetainedRegistryRecords(db: Database): number {
+  if (!tableExists(db, 'identity_document_registry')) {
+    return 0;
+  }
+  const hasVerif = tableExists(db, 'identity_verifications');
+  const row = hasVerif
+    ? queryOne<{ n: number }>(
+        db,
+        `SELECT COUNT(*) AS n
+         FROM identity_document_registry r
+         WHERE r.status = 'RETAINED_AFTER_DELETION'
+           AND r.owner_user_id IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM identity_verifications iv
+             WHERE iv.document_number_hash = r.document_number_hash
+           )`
+      )
+    : queryOne<{ n: number }>(
+        db,
+        `SELECT COUNT(*) AS n
+         FROM identity_document_registry
+         WHERE status = 'RETAINED_AFTER_DELETION'
+           AND owner_user_id IS NULL`
+      );
+  return Number(row?.n || 0);
+}
+
+/**
+ * Removes stale orphaned `RETAINED_AFTER_DELETION` registry rows left by
+ * previously deleted test accounts. MUST only be called from the
+ * development-only TEMP reset transaction.
+ */
+export function pruneOrphanedRetainedRegistryRecordsTx(db: Database): number {
+  if (!tableExists(db, 'identity_document_registry')) {
+    return 0;
+  }
+  const hasVerif = tableExists(db, 'identity_verifications');
+  if (hasVerif) {
+    runStmt(
+      db,
+      `DELETE FROM identity_document_registry
+       WHERE status = 'RETAINED_AFTER_DELETION'
+         AND owner_user_id IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM identity_verifications iv
+           WHERE iv.document_number_hash = identity_document_registry.document_number_hash
+         )`
+    );
+  } else {
+    runStmt(
+      db,
+      `DELETE FROM identity_document_registry
+       WHERE status = 'RETAINED_AFTER_DELETION'
+         AND owner_user_id IS NULL`
+    );
+  }
+  return db.getRowsModified();
+}
+
 /**
  * Deletes all identity database records owned exclusively by `userId` and queues
  * all associated encrypted storage keys in `pending_identity_storage_deletions`.
  *
- * MUST execute inside the caller's SQLite transaction BEFORE `DELETE FROM users`
- * so exclusive registry entries are deleted permanently (avoiding orphaned
- * RETAINED_AFTER_DELETION rows) and file deletions remain recoverable if disk I/O fails.
+ * By default (`retainRegistryAfterDeletion: true`), `identity_document_registry`
+ * entries are retained so `trg_users_retain_identity_hash` preserves production
+ * duplicate prevention after `DELETE FROM users`.
+ * Only the development-only TEMP reset flow passes `retainRegistryAfterDeletion: false`
+ * so test accounts can reuse CNICs after reset.
  */
 export function deleteUserIdentityDatabaseRecordsTx(
   db: Database,
   userId: string,
-  nowIso: string = new Date().toISOString()
+  nowIso: string = new Date().toISOString(),
+  options: DeleteUserIdentityDbOptions = {}
 ): IdentityDbCleanupResult {
+  const retainRegistry = options.retainRegistryAfterDeletion !== false;
   const storageKeys = collectUserIdentityStorageKeys(db, userId);
   const deletedCounts: Record<string, number> = {};
   let totalRowsDeleted = 0;
@@ -209,11 +287,10 @@ export function deleteUserIdentityDatabaseRecordsTx(
     }
   }
 
-  // Safely handle identity_document_registry ownership:
-  // 1. Delete entries owned exclusively by this user (not referenced by any other user).
-  // 2. If another user somehow references the same hash in identity_verifications,
-  //    never delete the shared row — reassign ownership to the remaining active user.
-  if (tableExists(db, 'identity_document_registry')) {
+  // Only remove exclusive registry entries when explicitly opted in by the dev-only reset.
+  // In production/self-service deletion, trg_users_retain_identity_hash marks them
+  // RETAINED_AFTER_DELETION with owner_user_id = NULL on DELETE FROM users.
+  if (!retainRegistry && tableExists(db, 'identity_document_registry')) {
     if (hasVerif) {
       runStmt(
         db,

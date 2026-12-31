@@ -219,7 +219,9 @@ export type OcrImageCandidateVariant =
   | 'original'
   | 'grayscale'
   | 'enhanced'
-  | 'fallback';
+  | 'fallback'
+  | 'upscaled'
+  | 'upscaled_norm';
 
 /**
  * In-memory raw OCR word observation preserving exact recognized text and

@@ -67,24 +67,24 @@ export const PK_NATIONAL_ID_PROFILE_CONFIG: CountryDocumentProfileConfig = {
   ],
   labels: {
     fullName: [
-      /\b(?:legal\s*full\s*name|full\s*name|holder\s*name|applicant\s*name|name)\b/i,
-      /(?<=^|[\s:;|\-.,\u060C\u061B\u06D4()[\]])نام(?=$|[\s:;|\-.,\u060C\u061B\u06D4()[\]])/
+      /\b(?:legal\s*full\s*name|full\s*name|card\s*holder(?:'s|s)?\s*(?:name|narne|nane)|holder(?:'s|s)?\s*(?:name|narne|nane)|applicant(?:'s|s)?\s*(?:name|narne|nane)|name|narne|nane)\b/i,
+      /(?<=^|[\s:;|\-.,\u060C\u061B\u06D4\u061F“”"()[\]])(?:مکمل\s*نام|قانونی\s*نام|[کك]ارڈ\s*ہولڈر\s*[کك]ا\s*نام|شناخت\s*[کك]نندہ\s*[کك]ا\s*نام|حامل\s*[کك]ارڈ\s*[کك]ا\s*نام|نام)(?=$|[\s:;|\-.,\u060C\u061B\u06D4\u061F“”"()[\]])/
     ],
     dateOfBirth: [
-      /\b(?:date\s*of\s*birth|d\.?\s*o\.?\s*b\.?|birth\s*date|born)\b/i,
-      /(?<=^|[\s:;|\-.,\u060C\u061B\u06D4()[\]])تاریخ\s*(?:پیدائش|ولادت)(?=$|[\s:;|\-.,\u060C\u061B\u06D4()[\]])/
+      /\b(?:[db0to]ate\s*(?:of|0f|ot)\s*(?:birth|girth)|of\s*birth|d\.?\s*o\.?\s*b\.?|birth\s*date|born)\b/i,
+      /(?<=^|[\s:;|\-.,\u060C\u061B\u06D4\u061F“”"()[\]])(?:تاریخ\s*(?:پیدائش|ولادت)|(?:پیدائش|ولادت)\s*[کك][یي]\s*تاریخ)(?=$|[\s:;|\-.,\u060C\u061B\u06D4\u061F“”"()[\]])/
     ],
     documentNumber: [
-      /\b(?:identity\s*(?:number|no\.?)|cnic\s*(?:number|no\.?)?|nic\s*(?:number|no\.?)|id\s*(?:number|no\.?)|document\s*(?:number|no\.?))\b/i,
-      /(?<=^|[\s:;|\-.,\u060C\u061B\u06D4()[\]])(?:قومی\s*)?شناختی\s*(?:[کك]ارڈ\s*)?نمبر(?=$|[\s:;|\-.,\u060C\u061B\u06D4()[\]])/
+      /\b(?:(?:identity|1dentity|ldentity|mdentity|entity)\s*(?:number|no\.?|num\.?|novbe|nipher)|cnic\s*(?:number|no\.?)?|nic\s*(?:number|no\.?)|id\s*(?:number|no\.?)|document\s*(?:number|no\.?))\b/i,
+      /(?<=^|[\s:;|\-.,\u060C\u061B\u06D4\u061F“”"()[\]])(?:(?:قومی\s*)?شناختی\s*(?:[کك]ارڈ\s*)?نمبر|[کك]ارڈ\s*نمبر)(?=$|[\s:;|\-.,\u060C\u061B\u06D4\u061F“”"()[\]])/
     ],
     expiryDate: [
-      /\b(?:date\s*of\s*expiry|expiry\s*date|expiration\s*date|valid\s*(?:until|upto|up\s*to|thru|through)|validity|exp\.?\s*date|exp\.?)\b/i,
-      /(?<=^|[\s:;|\-.,\u060C\u061B\u06D4()[\]])(?:تاریخ\s*(?:تنسیخ|میعاد|ختم)|میعاد(?:\s*اختتام)?|آخری\s*تاریخ)(?=$|[\s:;|\-.,\u060C\u061B\u06D4()[\]])/
+      /\b(?:[db0to]ate\s*(?:of|0f|ot)\s*expir(?:y|ation)|expiry\s*date|expiration\s*date|valid\s*(?:until|upto|up\s*to|thru|through)|validity|exp\.?\s*date|exp\.?)\b/i,
+      /(?<=^|[\s:;|\-.,\u060C\u061B\u06D4\u061F“”"()[\]])(?:تاریخ\s*(?:تنسیخ|میعاد|ختم)|(?:تنسیخ|میعاد(?:\s*ختم\s*ہونے)?)\s*[کك][یي]\s*تاریخ|میعاد(?:\s*اختتام)?|آخری\s*تاریخ)(?=$|[\s:;|\-.,\u060C\u061B\u06D4\u061F“”"()[\]])/
     ],
     country: [
-      /\b(?:country\s*of\s*stay|issuing\s*country|country|nationality)\b/i,
-      /(?<=^|[\s:;|\-.,\u060C\u061B\u06D4()[\]])(?:ملک\s*(?:قیام)?|جاری\s*[کك]نندہ\s*ملک|قومیت)(?=$|[\s:;|\-.,\u060C\u061B\u06D4()[\]])/
+      /\b(?:(?:country|coimiry|codnry)\s*(?:of|0f|ot)\s*stay|issuing\s*country|country|nationality)\b/i,
+      /(?<=^|[\s:;|\-.,\u060C\u061B\u06D4\u061F“”"()[\]])(?:ملک\s*(?:قیام)?|جاری\s*[کك]نندہ\s*ملک|قومیت)(?=$|[\s:;|\-.,\u060C\u061B\u06D4\u061F“”"()[\]])/
     ]
   },
   parserImplemented: true
@@ -132,40 +132,88 @@ interface LabelMatch {
   text: string;
 }
 
-const U_PRE = '(?<=^|[\\s:;|\\-.,\\u060C\\u061B\\u06D4()\\[\\]])';
-const U_POST = '(?=$|[\\s:;|\\-.,\\u060C\\u061B\\u06D4()\\[\\]])';
+const U_PRE = '(?<=^|[\\s:;|\\-.,\\u060C\\u061B\\u06D4\\u061F\\u201C\\u201D"()\\[\\]])';
+const U_POST = '(?=$|[\\s:;|\\-.,\\u060C\\u061B\\u06D4\\u061F\\u201C\\u201D"()\\[\\]])';
 
 const PK_LABEL_PATTERNS: ReadonlyArray<{ slot: PkFieldSlot; regex: RegExp }> = [
   // Relative/guardian name labels MUST precede plain name labels so they never leak into holder name.
-  { slot: 'fatherName', regex: /\b(?:father(?:'s|s)?\s*name|husband(?:'s|s)?\s*name|mother(?:'s|s)?\s*name|guardian(?:'s|s)?\s*name)\b/gi },
-  { slot: 'fatherName', regex: new RegExp(`${U_PRE}(?:والد|شوہر|والدہ|سرپرست)\\s*(?:[کك]ا|[کك][یي])?\\s*نام${U_POST}`, 'g') },
-  { slot: 'documentNumber', regex: /\b(?:identity\s*(?:number|no\.?)|cnic\s*(?:number|no\.?)?|nic\s*(?:number|no\.?)|id\s*(?:number|no\.?)|document\s*(?:number|no\.?))\b/gi },
+  { slot: 'fatherName', regex: /\b(?:father(?:'s|s)?\s*(?:name|narne|nane)|husband(?:'s|s)?\s*(?:name|narne|nane)|mother(?:'s|s)?\s*(?:name|narne|nane)|guardian(?:'s|s)?\s*(?:name|narne|nane))\b/gi },
+  { slot: 'fatherName', regex: new RegExp(`${U_PRE}(?:(?:والد|شوہر|والدہ|سرپرست)\\s*(?:[کك]ا|[کك][یي])?\\s*نام|نام\\s*(?:والد|شوہر|والدہ|سرپرست))${U_POST}`, 'g') },
+  { slot: 'documentNumber', regex: /\b(?:(?:identity|1dentity|ldentity|mdentity|entity)\s*(?:number|no\.?|num\.?|novbe|nipher)|cnic\s*(?:number|no\.?)?|nic\s*(?:number|no\.?)|id\s*(?:number|no\.?)|document\s*(?:number|no\.?))\b/gi },
   { slot: 'documentNumber', regex: new RegExp(`${U_PRE}(?:(?:قومی\\s*)?شناختی\\s*(?:[کك]ارڈ\\s*)?نمبر|[کك]ارڈ\\s*نمبر)${U_POST}`, 'g') },
-  { slot: 'dob', regex: /\b(?:date\s*of\s*birth|d\.?\s*o\.?\s*b\.?|birth\s*date|born)\b/gi },
-  { slot: 'dob', regex: new RegExp(`${U_PRE}تاریخ\\s*(?:پیدائش|ولادت)${U_POST}`, 'g') },
-  { slot: 'issueDate', regex: /\b(?:date\s*of\s*issue|issue\s*date|issued\s*on|d\.?\s*o\.?\s*i\.?)\b/gi },
-  { slot: 'issueDate', regex: new RegExp(`${U_PRE}تاریخ\\s*(?:اجراء|اجرا)${U_POST}`, 'g') },
-  { slot: 'expiryDate', regex: /\b(?:date\s*of\s*expiry|expiry\s*date|expiration\s*date|valid\s*(?:until|upto|up\s*to|thru|through)|validity|exp\.?\s*date|exp\.?)\b/gi },
-  { slot: 'expiryDate', regex: new RegExp(`${U_PRE}(?:تاریخ\\s*(?:تنسیخ|میعاد|ختم)|میعاد(?:\\s*اختتام)?|آخری\\s*تاریخ)${U_POST}`, 'g') },
-  { slot: 'country', regex: /\b(?:country\s*of\s*stay|issuing\s*country|country|nationality)\b/gi },
+  { slot: 'dob', regex: /\b(?:[db0to]ate\s*(?:of|0f|ot)\s*(?:birth|girth)|of\s*birth|d\.?\s*o\.?\s*b\.?|birth\s*date|born)\b/gi },
+  { slot: 'dob', regex: new RegExp(`${U_PRE}(?:تاریخ\\s*(?:پیدائش|ولادت)|(?:پیدائش|ولادت)\\s*[کك][یي]\\s*تاریخ)${U_POST}`, 'g') },
+  { slot: 'issueDate', regex: /\b(?:[db0to]ate\s*(?:of|0f|ot)\s*(?:issue|1ssue|lssue)|issue\s*date|issued\s*on|d\.?\s*o\.?\s*i\.?)\b/gi },
+  { slot: 'issueDate', regex: new RegExp(`${U_PRE}(?:تاریخ\\s*(?:اجراء|اجرا|جاری)|(?:اجراء|اجرا)\\s*[کك][یي]\\s*تاریخ)${U_POST}`, 'g') },
+  { slot: 'expiryDate', regex: /\b(?:[db0to]ate\s*(?:of|0f|ot)\s*expir(?:y|ation)|expiry\s*date|expiration\s*date|valid\s*(?:until|upto|up\s*to|thru|through)|validity|exp\.?\s*date|exp\.?)\b/gi },
+  { slot: 'expiryDate', regex: new RegExp(`${U_PRE}(?:تاریخ\\s*(?:تنسیخ|میعاد|ختم)|(?:تنسیخ|میعاد(?:\\s*ختم\\s*ہونے)?)\\s*[کك][یي]\\s*تاریخ|میعاد(?:\\s*اختتام)?|آخری\\s*تاریخ)${U_POST}`, 'g') },
+  { slot: 'country', regex: /\b(?:(?:country|coimiry|codnry)\s*(?:of|0f|ot)\s*stay|issuing\s*country|country|nationality)\b/gi },
   { slot: 'country', regex: new RegExp(`${U_PRE}(?:ملک\\s*قیام|جاری\\s*[کك]نندہ\\s*ملک|ملک|قومیت)${U_POST}`, 'g') },
   { slot: 'gender', regex: /\b(?:gender|sex)\b/gi },
   { slot: 'gender', regex: new RegExp(`${U_PRE}جنس${U_POST}`, 'g') },
-  { slot: 'name', regex: /\b(?:legal\s*full\s*name|full\s*name|holder\s*name|applicant\s*name|name)\b/gi },
-  { slot: 'name', regex: new RegExp(`${U_PRE}(?:مکمل\\s*نام|قانونی\\s*نام|نام)${U_POST}`, 'g') }
+  { slot: 'name', regex: /\b(?:legal\s*full\s*name|full\s*name|card\s*holder(?:'s|s)?\s*(?:name|narne|nane)|holder(?:'s|s)?\s*(?:name|narne|nane)|applicant(?:'s|s)?\s*(?:name|narne|nane)|name|narne|nane)\b/gi },
+  { slot: 'name', regex: new RegExp(`${U_PRE}(?:مکمل\\s*نام|قانونی\\s*نام|[کك]ارڈ\\s*ہولڈر\\s*[کك]ا\\s*نام|شناخت\\s*[کك]نندہ\\s*[کك]ا\\s*نام|حامل\\s*[کك]ارڈ\\s*[کك]ا\\s*نام|نام)${U_POST}`, 'g') }
 ];
 
+const BIDI_OR_NOISE_MARK_REGEX = /[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF\u0640\u0610-\u061A\u064B-\u0652\u0656-\u065F\u0670\u06D6-\u06ED]/;
+const UNICODE_SPACE_CHAR_REGEX = /[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/;
+const UNICODE_DASH_CHAR_REGEX = /[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]/;
+
+/**
+ * Produces a label-matching view of a line that strips invisible bidi control wrappers,
+ * optional Arabic/Urdu harakat (such as izafat kasra in "تاریخِ پیدائش"), and tatweel,
+ * and folds unambiguous Arabic/Urdu codepoint equivalents (أ/إ/ٱ->ا, ك->ک, ي/ى->ی) while
+ * maintaining exact UTF-16 start/end index maps back into the original unmodified line.
+ * Preserves ZWNJ (U+200C), Maddah (U+0653), Hamza (U+0654/U+0655), and logical RTL order.
+ */
+function buildMappedLabelMatchView(line: string): {
+  text: string;
+  origStart: number[];
+  origEnd: number[];
+} {
+  let text = '';
+  const origStart: number[] = [];
+  const origEnd: number[] = [];
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (BIDI_OR_NOISE_MARK_REGEX.test(ch)) {
+      continue;
+    }
+    let mapped = ch;
+    if (ch === '\u0623' || ch === '\u0625' || ch === '\u0671') {
+      mapped = '\u0627';
+    } else if (ch === '\u0643') {
+      mapped = '\u06A9';
+    } else if (ch === '\u064A' || ch === '\u0649') {
+      mapped = '\u06CC';
+    } else if (UNICODE_SPACE_CHAR_REGEX.test(ch)) {
+      mapped = ' ';
+    } else if (UNICODE_DASH_CHAR_REGEX.test(ch)) {
+      mapped = '-';
+    }
+    text += mapped;
+    origStart.push(i);
+    origEnd.push(i + 1);
+  }
+
+  return { text, origStart, origEnd };
+}
+
 function findOrderedLabelMatches(line: string): LabelMatch[] {
+  const view = buildMappedLabelMatchView(line);
+  if (!view.text) return [];
   const matches: LabelMatch[] = [];
   for (const { slot, regex } of PK_LABEL_PATTERNS) {
     const r = new RegExp(regex.source, regex.flags);
     let m: RegExpExecArray | null;
-    while ((m = r.exec(line)) !== null) {
-      const start = m.index;
-      const end = m.index + m[0].length;
+    while ((m = r.exec(view.text)) !== null) {
+      if (m[0].length === 0) continue;
+      const start = view.origStart[m.index];
+      const end = view.origEnd[m.index + m[0].length - 1];
       const overlaps = matches.some((existing) => start < existing.end && end > existing.start);
       if (!overlaps) {
-        matches.push({ slot, start, end, text: m[0] });
+        matches.push({ slot, start, end, text: line.slice(start, end) });
       }
     }
   }
@@ -243,6 +291,94 @@ export function normalizePakistanCnicNumber(raw: string | null | undefined): str
   }
 
   return null;
+}
+
+export interface PakistanCnicTokenInspection {
+  rawToken: string;
+  normalized: string | null;
+  status: 'VALID' | 'AMBIGUOUS_SYMBOL' | 'INVALID';
+  reason: 'OK' | 'TOO_MANY_CONFUSABLES' | 'AMBIGUOUS_OCR_SYMBOL' | 'INVALID_LENGTH_OR_FORMAT';
+}
+
+const AMBIGUOUS_CNIC_SYMBOL_REGEX = /[%§?*~#@$!&]/;
+
+/**
+ * Classifies a CNIC-shaped OCR token without ever guessing ambiguous symbols or
+ * inventing missing digits. Preserves the original token for diagnostics/internal use.
+ *
+ * - Accepts exact 13-digit values or at most 2 narrow 1-to-1 confusables (O/o/Q->0,
+ *   I/l/|->1, S->5, B->8).
+ * - Rejects ambiguous symbols like '%' (e.g. "38403-93463%-1" or "38403-93463%6-1")
+ *   because Pakistani CNICs have no checksum and '%' has no deterministic digit mapping.
+ */
+export function inspectPakistanCnicToken(raw: string | null | undefined): PakistanCnicTokenInspection {
+  const rawToken = typeof raw === 'string' ? raw.trim() : '';
+  if (!rawToken) {
+    return {
+      rawToken,
+      normalized: null,
+      status: 'INVALID',
+      reason: 'INVALID_LENGTH_OR_FORMAT'
+    };
+  }
+  const normalized = normalizePakistanCnicNumber(rawToken);
+  if (normalized) {
+    return { rawToken, normalized, status: 'VALID', reason: 'OK' };
+  }
+  const mixedNorm = normalizeMixedScriptNumericText(rawToken).trim();
+  if (
+    /^\s*[\dA-Za-z|%§?*~#@$!&]{4,7}\s*-\s*[\dA-Za-z|%§?*~#@$!&]{5,9}\s*-\s*[\dA-Za-z|%§?*~#@$!&]{1,2}\s*$/.test(
+      mixedNorm
+    ) &&
+    AMBIGUOUS_CNIC_SYMBOL_REGEX.test(mixedNorm)
+  ) {
+    return {
+      rawToken,
+      normalized: null,
+      status: 'AMBIGUOUS_SYMBOL',
+      reason: 'AMBIGUOUS_OCR_SYMBOL'
+    };
+  }
+  const dashedAny = new RegExp(
+    `^([\\d${CNIC_DIGIT_CONFUSABLES}]{5})\\s*-\\s*([\\d${CNIC_DIGIT_CONFUSABLES}]{7})\\s*-\\s*([\\d${CNIC_DIGIT_CONFUSABLES}])$`
+  ).exec(mixedNorm);
+  if (dashedAny) {
+    return {
+      rawToken,
+      normalized: null,
+      status: 'INVALID',
+      reason: 'TOO_MANY_CONFUSABLES'
+    };
+  }
+  return {
+    rawToken,
+    normalized: null,
+    status: 'INVALID',
+    reason: 'INVALID_LENGTH_OR_FORMAT'
+  };
+}
+
+const CANDIDATE_AMBIGUOUS_CNIC_TOKEN_REGEX =
+  /(?<![A-Za-z0-9])[\dA-Za-z|%§?*~#@$!&]{4,7}\s*-\s*[\dA-Za-z|%§?*~#@$!&]{5,9}\s*-\s*[\dA-Za-z|%§?*~#@$!&]{1,2}(?![A-Za-z0-9])/g;
+
+/**
+ * Returns true when an OCR line contains a CNIC-shaped dashed token that failed strict
+ * 13-digit extraction (e.g. "38403-93463%-1" or "38403-93463%6-1") so callers can
+ * record PARSE_REJECTED diagnostics without guessing ambiguous symbols or missing digits.
+ */
+export function lineHasAmbiguousOrRejectedCnicToken(line: string | null | undefined): boolean {
+  if (typeof line !== 'string' || !line) return false;
+  const mixedNorm = normalizeMixedScriptNumericText(line);
+  const re = new RegExp(CANDIDATE_AMBIGUOUS_CNIC_TOKEN_REGEX.source, 'g');
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(mixedNorm)) !== null) {
+    const inspected = inspectPakistanCnicToken(m[0]);
+    if (inspected.status === 'AMBIGUOUS_SYMBOL') return true;
+    if (/\d{4,}/.test(m[0]) && inspected.status === 'INVALID') {
+      return true;
+    }
+  }
+  return false;
 }
 
 function extractNormalizedCnicFromText(text: string): Array<{ formatted: string; rawSpan: string }> {
@@ -350,7 +486,7 @@ export function textHasUrduPakistanCnicMarkers(rawText: string): boolean {
   }
   if (
     new RegExp(
-      `${U_PRE}(?:شناختی\\s*(?:[کك]ارڈ\\s*)?نمبر|تاریخ\\s*(?:پیدائش|ولادت|اجراء|اجرا|تنسیخ|میعاد|ختم)|والد\\s*(?:[کك]ا)?\\s*نام|شوہر\\s*(?:[کك]ا)?\\s*نام|ملک\\s*قیام|تاحیات|تا\\s*حیات|لائف\\s*ٹائم)${U_POST}`
+      `${U_PRE}(?:(?:قومی\\s*)?شناختی\\s*(?:[کك]ارڈ\\s*)?نمبر|[کك]ارڈ\\s*نمبر|تاریخ\\s*(?:پیدائش|ولادت|اجراء|اجرا|جاری|تنسیخ|میعاد|ختم)|(?:پیدائش|ولادت|اجراء|اجرا|تنسیخ|میعاد(?:\\s*ختم\\s*ہونے)?)\\s*[کك][یي]\\s*تاریخ|آخری\\s*تاریخ|(?:والد|شوہر|والدہ|سرپرست)\\s*(?:[کك]ا|[کك][یي])?\\s*نام|نام\\s*(?:والد|شوہر|والدہ|سرپرست)|مکمل\\s*نام|قانونی\\s*نام|[کك]ارڈ\\s*ہولڈر\\s*[کك]ا\\s*نام|شناخت\\s*[کك]نندہ\\s*[کك]ا\\s*نام|حامل\\s*[کك]ارڈ\\s*[کك]ا\\s*نام|ملک\\s*قیام|جاری\\s*[کك]نندہ\\s*ملک|قومیت|تاحیات(?:\\s*(?:میعاد|[کك]ارآمد))?|تا\\s*حیات(?:\\s*میعاد)?|لائف\\s*ٹائم|بغیر\\s*میعاد)${U_POST}`
     ).test(urNorm)
   ) {
     return true;
@@ -477,6 +613,30 @@ export function extractPakistanNationalIdFields(
         });
         return true;
       }
+      // If OCR placed a secondary-script token or symbol column after a wide gap/pipe
+      // on the same line (e.g. "Name: Ali Raza | ..."), evaluate the first clean segment.
+      const colParts = splitColumnValues(cleaned);
+      if (colParts.length >= 2) {
+        const firstPart = cleanLabelValueSlice(colParts[0]);
+        if (
+          firstPart &&
+          !/\b(?:father|husband|mother|guardian)\b/i.test(firstPart) &&
+          !/(?:والد|شوہر|والدہ|سرپرست)/.test(normalizeUrduForLabelMatch(firstPart))
+        ) {
+          const firstName = helpers.cleanName(firstPart);
+          if (firstName) {
+            output.fullNames.push({
+              value: firstName,
+              source: 'labeled_text',
+              rawLineText,
+              rawValueSpan: firstPart,
+              lineIndex,
+              afterCharIndex
+            });
+            return true;
+          }
+        }
+      }
       return false;
     }
 
@@ -561,6 +721,12 @@ export function extractPakistanNationalIdFields(
     return false;
   };
 
+  // Track consumed value lines and relative/guardian label lines so an above-label
+  // lookup for holder name can never steal a father/husband/mother/guardian name.
+  const consumedValueLines = new Set<number>();
+  const fatherNameLabelLines = new Set<number>();
+  const unresolvedIssueDateLabelLines = new Set<number>();
+
   // 2. Scan every line for labels (inline, multi-label row, multi-line, and column-based).
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -581,6 +747,12 @@ export function extractPakistanNationalIdFields(
       continue;
     }
 
+    for (const lm of labelMatches) {
+      if (lm.slot === 'fatherName') {
+        fatherNameLabelLines.add(i);
+      }
+    }
+
     // Track which labels had inline values directly following them on this line.
     const labelsWithoutInline: LabelMatch[] = [];
     for (let li = 0; li < labelMatches.length; li++) {
@@ -593,17 +765,270 @@ export function extractPakistanNationalIdFields(
         if (!consumed) {
           labelsWithoutInline.push(current);
         }
+      } else if (
+        li === 0 &&
+        /[\u0600-\u06FF]/.test(current.text) &&
+        current.slot !== 'fatherName' &&
+        current.slot !== 'gender'
+      ) {
+        // Support RTL Urdu OCR line order where the value precedes the label
+        // (e.g. "سلمان خان :نام", "۱۰.۱۱.۱۹۸۷ :تاریخ پیدائش", "۳۸۴۰۳-۹۳۴۶۳۹۶-۱ :شناختی کارڈ نمبر")
+        // without ever reversing RTL character order.
+        const beforeSlice = cleanLabelValueSlice(line.slice(0, current.start));
+        const consumedRtl =
+          beforeSlice.length >= 2 && pushSlotValue(current.slot, beforeSlice, i, 0);
+        if (!consumedRtl) {
+          labelsWithoutInline.push(current);
+        }
       } else {
         labelsWithoutInline.push(current);
       }
     }
 
+    // Track stacked single-label date header blocks (e.g. SPARSE_TEXT emitting
+    // "Date of Issue", optional short non-date noise line, "Date of Expiry",
+    // optional 1-char noise "o", "12.06.2013", "12.06.2020").
+    // Requires explicit distinct date labels AND exact value count AND chronological sanity;
+    // never assigns bare dates based only on order.
+    if (
+      labelsWithoutInline.length === 1 &&
+      (labelsWithoutInline[0].slot === 'dob' ||
+        labelsWithoutInline[0].slot === 'issueDate' ||
+        labelsWithoutInline[0].slot === 'expiryDate')
+    ) {
+      const isTinyNoiseLine = (text: string): boolean => {
+        const trimmed = text.trim();
+        return trimmed.length > 0 && trimmed.length <= 2 && !/\d/.test(trimmed);
+      };
+      const isHeaderGapNoiseLine = (text: string): boolean => {
+        const trimmed = text.trim();
+        if (!trimmed || trimmed.length > 20 || /\d/.test(trimmed)) return false;
+        if (findOrderedLabelMatches(trimmed).length > 0) return false;
+        if (helpers.parseDateToIso(trimmed, 'dob') || helpers.parseDateToIso(trimmed, 'expiry')) {
+          return false;
+        }
+        return true;
+      };
+      const stackedSlots: PkFieldSlot[] = [labelsWithoutInline[0].slot];
+      let cursor = i + 1;
+      let skippedHeaderNoise = false;
+      while (cursor < lines.length && stackedSlots.length < 3) {
+        const nextLabels = findOrderedLabelMatches(lines[cursor]);
+        if (nextLabels.length === 0) {
+          // Tolerate at most one short non-date, non-label OCR noise line between
+          // two distinct stacked date labels (e.g. "Date of issue" / "ots castioe Bh" / "Date of Expiry").
+          if (
+            !skippedHeaderNoise &&
+            cursor + 1 < lines.length &&
+            isHeaderGapNoiseLine(lines[cursor])
+          ) {
+            const afterNoiseLabels = findOrderedLabelMatches(lines[cursor + 1]);
+            if (afterNoiseLabels.length === 1) {
+              const afterSlot = afterNoiseLabels[0].slot;
+              const afterInline = cleanLabelValueSlice(
+                lines[cursor + 1].slice(afterNoiseLabels[0].end)
+              );
+              if (
+                (afterSlot === 'dob' ||
+                  afterSlot === 'issueDate' ||
+                  afterSlot === 'expiryDate') &&
+                !stackedSlots.includes(afterSlot) &&
+                afterInline.length < 2
+              ) {
+                skippedHeaderNoise = true;
+                cursor++;
+                continue;
+              }
+            }
+          }
+          break;
+        }
+        if (nextLabels.length !== 1) break;
+        const nextSlot = nextLabels[0].slot;
+        if (
+          nextSlot !== 'dob' &&
+          nextSlot !== 'issueDate' &&
+          nextSlot !== 'expiryDate'
+        ) {
+          break;
+        }
+        if (stackedSlots.includes(nextSlot)) break;
+        const nextInline = cleanLabelValueSlice(lines[cursor].slice(nextLabels[0].end));
+        if (nextInline.length >= 2) break;
+        stackedSlots.push(nextSlot);
+        cursor++;
+      }
+
+      if (stackedSlots.length >= 2) {
+        let valStart = cursor;
+        if (valStart < lines.length && isTinyNoiseLine(lines[valStart])) {
+          valStart++;
+        }
+        if (valStart + stackedSlots.length <= lines.length) {
+          const parsedBlock: Array<{
+            slot: PkFieldSlot;
+            raw: string;
+            lineIndex: number;
+            iso: string | null;
+            isLifetime: boolean;
+          }> = [];
+          let allValid = true;
+          for (let bi = 0; bi < stackedSlots.length; bi++) {
+            const slot = stackedSlots[bi];
+            const vIdx = valStart + bi;
+            const rawVal = cleanLabelValueSlice(lines[vIdx]);
+            if (findOrderedLabelMatches(lines[vIdx]).length > 0) {
+              allValid = false;
+              break;
+            }
+            if (slot === 'expiryDate' && isStrictLifetimeMarker(rawVal)) {
+              parsedBlock.push({ slot, raw: rawVal, lineIndex: vIdx, iso: null, isLifetime: true });
+              continue;
+            }
+            const iso = helpers.parseDateToIso(rawVal, slot === 'dob' ? 'dob' : 'expiry');
+            if (!iso) {
+              allValid = false;
+              break;
+            }
+            parsedBlock.push({ slot, raw: rawVal, lineIndex: vIdx, iso, isLifetime: false });
+          }
+          if (allValid) {
+            const dobIso = parsedBlock.find((p) => p.slot === 'dob')?.iso ?? null;
+            const issueIso = parsedBlock.find((p) => p.slot === 'issueDate')?.iso ?? null;
+            const expIso = parsedBlock.find((p) => p.slot === 'expiryDate')?.iso ?? null;
+            const orderOk =
+              (!dobIso || !issueIso || dobIso < issueIso) &&
+              (!dobIso || !expIso || dobIso < expIso) &&
+              (!issueIso || !expIso || issueIso <= expIso);
+            if (orderOk) {
+              for (const item of parsedBlock) {
+                pushSlotValue(item.slot, item.raw, item.lineIndex, 0);
+                consumedValueLines.add(item.lineIndex);
+              }
+            }
+            // Consume the stacked header + value lines even when chronological sanity fails
+            // so the single-label fallback cannot assign one value to the wrong header.
+            i = valStart + stackedSlots.length - 1;
+            continue;
+          }
+        }
+      }
+    }
+
     // Single label without inline value: inspect the immediately following non-label line.
     if (labelsWithoutInline.length === 1 && i + 1 < lines.length) {
+      const targetSlot = labelsWithoutInline[0].slot;
+      if (targetSlot === 'issueDate') {
+        unresolvedIssueDateLabelLines.add(i);
+      }
       const nextLine = lines[i + 1];
       const nextLabels = findOrderedLabelMatches(nextLine);
-      if (nextLabels.length === 0) {
-        pushSlotValue(labelsWithoutInline[0].slot, nextLine, i + 1, 0);
+      let resolvedValue = false;
+      // Guard: never let an expiryDate label steal the first of two consecutive dates
+      // immediately after an unresolved issueDate label.
+      const hasNearbyUnresolvedIssue =
+        targetSlot === 'expiryDate' &&
+        (unresolvedIssueDateLabelLines.has(i - 1) || unresolvedIssueDateLabelLines.has(i - 2));
+      const lookDateStart =
+        nextLine.trim().length <= 2 && !/\d/.test(nextLine) ? i + 2 : i + 1;
+      const twoConsecutiveDatesFollow =
+        hasNearbyUnresolvedIssue &&
+        lookDateStart + 1 < lines.length &&
+        (() => {
+          const d1 = helpers.parseDateToIso(cleanLabelValueSlice(lines[lookDateStart]), 'expiry');
+          const d2 = helpers.parseDateToIso(cleanLabelValueSlice(lines[lookDateStart + 1]), 'expiry');
+          return Boolean(d1 && d2 && d1 < d2);
+        })();
+      if (nextLabels.length === 0 && !twoConsecutiveDatesFollow) {
+        const applied = pushSlotValue(targetSlot, nextLine, i + 1, 0);
+        if (applied) {
+          consumedValueLines.add(i + 1);
+          if (targetSlot === 'issueDate') unresolvedIssueDateLabelLines.delete(i);
+          resolvedValue = true;
+        }
+        // If a single-char OCR noise line separates an explicit label from its value,
+        // inspect one line further only for non-ambiguous fields.
+        if (
+          !applied &&
+          nextLine.trim().length <= 2 &&
+          !/\d/.test(nextLine) &&
+          i + 2 < lines.length &&
+          findOrderedLabelMatches(lines[i + 2]).length === 0
+        ) {
+          const secondApplied = pushSlotValue(targetSlot, lines[i + 2], i + 2, 0);
+          if (secondApplied) {
+            consumedValueLines.add(i + 2);
+            if (targetSlot === 'issueDate') unresolvedIssueDateLabelLines.delete(i);
+            continue;
+          }
+        }
+        // For an explicit DOB label only (e.g. SPARSE_TEXT interleaving a CNIC line and
+        // short OCR noise between "Date of Birth" and "10.11.1987"), look up to 3 lines
+        // ahead while stopping immediately at any other label or non-DOB date keyword.
+        if (!applied && targetSlot === 'dob') {
+          const isAlreadyUsedDate = (iso: string): boolean =>
+            output.issueDates.some((d) => d.value === iso) ||
+            output.expiryDates.some((d) => d.value === iso);
+          const isSafeSkippedInterleavedLine = (text: string): boolean => {
+            const trimmed = text.trim();
+            if (!trimmed) return true;
+            if (findOrderedLabelMatches(trimmed).length > 0) return false;
+            if (/\b(?:issue|issued|expir|valid|lifetime|birth|born)\b/i.test(trimmed)) return false;
+            // Never skip over a valid date — only skip non-date noise or CNIC-shaped lines.
+            if (helpers.parseDateToIso(trimmed, 'dob')) return false;
+            if (helpers.parseDateToIso(trimmed, 'expiry')) return false;
+            return true;
+          };
+          for (let look = 2; look <= 3 && i + look < lines.length; look++) {
+            const prevLine = lines[i + look - 1];
+            if (!isSafeSkippedInterleavedLine(prevLine)) break;
+            const candidateLine = lines[i + look];
+            if (findOrderedLabelMatches(candidateLine).length > 0) break;
+            const cleanedCand = cleanLabelValueSlice(candidateLine);
+            const dobIso = helpers.parseDateToIso(cleanedCand, 'dob');
+            if (!dobIso) continue;
+            if (isAlreadyUsedDate(dobIso)) break;
+            const chronOk =
+              output.issueDates.every((d) => dobIso < d.value) &&
+              output.expiryDates.every((d) => dobIso < d.value);
+            if (chronOk) {
+              pushSlotValue('dob', candidateLine, i + look, 0);
+              consumedValueLines.add(i + look);
+            }
+            break;
+          }
+        }
+      }
+      // If an explicit standalone holder-name label had no inline or below value,
+      // check the immediately preceding line ONLY when it is unconsumed, label-free,
+      // and not preceded by a relative/guardian label line.
+      if (
+        !resolvedValue &&
+        targetSlot === 'name' &&
+        i - 1 >= 0 &&
+        !consumedValueLines.has(i - 1) &&
+        !fatherNameLabelLines.has(i - 2) &&
+        findOrderedLabelMatches(lines[i - 1]).length === 0
+      ) {
+        if (pushSlotValue('name', lines[i - 1], i - 1, 0)) {
+          consumedValueLines.add(i - 1);
+        }
+      }
+      continue;
+    }
+
+    // Handle a standalone holder-name label on the final line of OCR text.
+    if (
+      labelsWithoutInline.length === 1 &&
+      labelsWithoutInline[0].slot === 'name' &&
+      i + 1 >= lines.length &&
+      i - 1 >= 0 &&
+      !consumedValueLines.has(i - 1) &&
+      !fatherNameLabelLines.has(i - 2) &&
+      findOrderedLabelMatches(lines[i - 1]).length === 0
+    ) {
+      if (pushSlotValue('name', lines[i - 1], i - 1, 0)) {
+        consumedValueLines.add(i - 1);
       }
       continue;
     }
@@ -611,7 +1036,15 @@ export function extractPakistanNationalIdFields(
     // Multi-column header row (e.g. "Date of Birth   Date of Issue   Date of Expiry"
     // followed by "14.08.1991   14.08.2021   Lifetime", or "Name   Father Name").
     if (labelsWithoutInline.length >= 2 && i + 1 < lines.length) {
-      const nextLine = lines[i + 1];
+      let valIdx = i + 1;
+      if (
+        lines[valIdx].trim().length <= 2 &&
+        !/\d/.test(lines[valIdx]) &&
+        valIdx + 1 < lines.length
+      ) {
+        valIdx++;
+      }
+      const nextLine = lines[valIdx];
       if (findOrderedLabelMatches(nextLine).length > 0) continue;
 
       const allStructuredSlots = labelsWithoutInline.every((l) =>
@@ -629,7 +1062,7 @@ export function extractPakistanNationalIdFields(
       // Only map columns when counts match strictly — never guess or shift mismatched columns.
       if (cols.length === labelsWithoutInline.length) {
         for (let ci = 0; ci < labelsWithoutInline.length; ci++) {
-          pushSlotValue(labelsWithoutInline[ci].slot, cols[ci], i + 1, 0);
+          pushSlotValue(labelsWithoutInline[ci].slot, cols[ci], valIdx, 0);
         }
       }
     }

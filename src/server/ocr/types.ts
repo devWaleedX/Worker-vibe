@@ -213,8 +213,91 @@ export interface OcrDocumentDiagnostics {
 }
 
 /**
- * Independent per-image OCR result retained in memory without raw OCR text.
+ * Image preprocessing candidate tried during local OCR recognition.
+ */
+export type OcrImageCandidateVariant =
+  | 'original'
+  | 'grayscale'
+  | 'enhanced'
+  | 'fallback';
+
+/**
+ * In-memory raw OCR word observation preserving exact recognized text and
+ * actual engine confidence (0..100 scale) when available — never invented.
+ */
+export interface RawOcrWordCapture {
+  text: string;
+  confidence: number | null;
+  lineIndex: number;
+}
+
+/**
+ * In-memory raw OCR line observation preserving exact recognized text and
+ * actual engine confidence (0..100 scale) when available — never invented.
+ */
+export interface RawOcrLineCapture {
+  text: string;
+  confidence: number | null;
+  words: RawOcrWordCapture[];
+}
+
+/**
+ * In-memory summary of one image-candidate OCR attempt.
+ * Contains metrics only (no raw text), but remains strictly internal/in-memory.
+ */
+export interface RawOcrCandidateSummary {
+  variant: OcrImageCandidateVariant;
+  psm: string;
+  rotationAngle: OcrDiagnosticRotationAngle;
+  language: string;
+  confidence: number | null;
+  textLength: number;
+  nonWhitespaceChars: number;
+  lineCount: number;
+  wordCount: number;
+  readableWordCount: number;
+  durationMs: number;
+  score: number;
+  selected: boolean;
+}
+
+/**
+ * In-memory-only raw OCR capture for a single language pass on a single document side.
+ * Preserves unmodified engine text (including low-confidence words, labels, numbers,
+ * dates, English, and Urdu) separately from parsed/normalized fields.
+ * MUST NEVER be logged, persisted in diagnostics, or returned in public API responses.
+ */
+export interface RawOcrPassCapture {
+  side: OcrImageSide;
+  language: string;
+  variant: OcrImageCandidateVariant;
+  psm: string;
+  rotationAngle: OcrDiagnosticRotationAngle;
+  rawText: string;
+  confidence: number | null;
+  lines: RawOcrLineCapture[];
+  wordCount: number;
+  lineCount: number;
+  durationMs: number;
+  candidatesEvaluated: RawOcrCandidateSummary[];
+}
+
+/**
+ * In-memory-only raw OCR captures retained per document side, keeping primary (e.g. English)
+ * and secondary (e.g. Urdu) language outputs strictly separate without overwriting either.
+ * MUST NEVER be logged, persisted in diagnostics, or returned in public API responses.
+ */
+export interface RawOcrSideCapture {
+  side: OcrImageSide;
+  primary: RawOcrPassCapture | null;
+  secondary: RawOcrPassCapture | null;
+}
+
+/**
+ * Independent per-image OCR result retained in memory.
  * Supports separate front/back/data_page inspection and provenance tracking.
+ * When present, `rawCapture` is attached as a non-enumerable in-memory-only property
+ * so accidental serialization cannot leak raw OCR text into logs or API responses.
  */
 export interface OcrSideExtractionResult {
   side: OcrImageSide;
@@ -222,6 +305,7 @@ export interface OcrSideExtractionResult {
   result: NormalizedIdentityOcrResult | null;
   reason?: string;
   diagnostics?: OcrSideDiagnostics;
+  rawCapture?: RawOcrSideCapture;
 }
 
 /**

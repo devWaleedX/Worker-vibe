@@ -50,13 +50,18 @@ import type {
   OcrFieldDiagnosticCode,
   OcrFieldDiagnosticsMap,
   OcrFieldSource,
+  OcrImageCandidateVariant,
   OcrImageSide,
   OcrMrzFormat,
   OcrPassExecutionDiagnostic,
   OcrPassStatus,
   OcrSecondaryPassStatus,
   OcrSideDiagnostics,
-  OcrSideExtractionResult
+  OcrSideExtractionResult,
+  RawOcrCandidateSummary,
+  RawOcrLineCapture,
+  RawOcrPassCapture,
+  RawOcrSideCapture
 } from './ocr/types.ts';
 
 export const LOCAL_OCR_ENGINE_NAME = 'tesseract.js-local';
@@ -86,9 +91,11 @@ export const LOCAL_OCR_MAX_PREPROCESSED_PIXELS = 8_000_000;
 export const LOCAL_OCR_MIN_UPSCALE_LONG_EDGE = 1200;
 export const LOCAL_OCR_UPSCALE_TARGET_LONG_EDGE = 1600;
 const LOCAL_OCR_MIN_FALLBACK_BUDGET_MS = 2500;
+const LOCAL_OCR_MIN_CANDIDATE_BUDGET_MS = 1200;
 const LOCAL_OCR_LOW_CONTRAST_STDDEV = 48;
 const LOCAL_OCR_LOW_RANGE_THRESHOLD = 180;
 const LOCAL_OCR_ORIENTATION_RETRY_CONFIDENCE_CEILING = 65;
+const LOCAL_OCR_HIGH_CONFIDENCE_CANDIDATE_THRESHOLD = 75;
 
 const requireFromHere = createRequire(import.meta.url);
 
@@ -121,6 +128,7 @@ export type LocalOcrPassRunner = (
 ) => Promise<
   ParsedIdentityOcrOutput & {
     recognizedUrduMarkers?: boolean;
+    rawCapture?: RawOcrPassCapture;
     passDiagnostic: OcrPassExecutionDiagnostic;
   }
 >;
@@ -751,8 +759,11 @@ function resolveConfidenceForSpan(params: {
   if (ocrLines.length === 0) return null;
 
   const targetLineNorm = normalizeMatchToken(rawLineText);
-  const valueTokens = tokenizeMatchText(rawValueSpan);
-  const compactValue = normalizeMatchToken(rawValueSpan);
+  // Normalize mixed-script digits strictly for matching normalized rawValueSpan
+  // back to the original OCR word so real word-level confidence is preserved
+  // (e.g. Urdu digits with 28% confidence do not fall back to a higher line average).
+  const valueTokens = tokenizeMatchText(normalizeMixedScriptNumericText(rawValueSpan));
+  const compactValue = normalizeMatchToken(normalizeMixedScriptNumericText(rawValueSpan));
 
   let matchedLine: OcrLineConfidence | undefined;
   if (lineIndex !== undefined && lineIndex >= 0 && lineIndex < ocrLines.length) {
@@ -765,7 +776,9 @@ function resolveConfidenceForSpan(params: {
     matchedLine = ocrLines.find((l) => normalizeMatchToken(l.text) === targetLineNorm);
   }
   if (!matchedLine && compactValue.length > 0) {
-    matchedLine = ocrLines.find((l) => normalizeMatchToken(l.text).includes(compactValue));
+    matchedLine = ocrLines.find((l) =>
+      normalizeMatchToken(normalizeMixedScriptNumericText(l.text)).includes(compactValue)
+    );
   }
   if (!matchedLine) return null;
 
@@ -789,7 +802,7 @@ function resolveConfidenceForSpan(params: {
       let foundIdx = -1;
       for (let wi = 0; wi < searchWords.length; wi++) {
         if (matchedWordIndices.has(wi)) continue;
-        const wNorm = normalizeMatchToken(searchWords[wi].text);
+        const wNorm = normalizeMatchToken(normalizeMixedScriptNumericText(searchWords[wi].text));
         if (!wNorm) continue;
         if (wNorm === token) {
           foundIdx = wi;
@@ -799,7 +812,7 @@ function resolveConfidenceForSpan(params: {
       if (foundIdx === -1) {
         for (let wi = 0; wi < searchWords.length; wi++) {
           if (matchedWordIndices.has(wi)) continue;
-          const wNorm = normalizeMatchToken(searchWords[wi].text);
+          const wNorm = normalizeMatchToken(normalizeMixedScriptNumericText(searchWords[wi].text));
           if (!wNorm) continue;
           if (wNorm.includes(token) || (wNorm.length >= 2 && token.includes(wNorm))) {
             foundIdx = wi;
@@ -817,7 +830,7 @@ function resolveConfidenceForSpan(params: {
     if (matchedWordConfidences.length === 0 && compactValue.length >= 2) {
       let combined = '';
       for (let wi = 0; wi < searchWords.length; wi++) {
-        const wNorm = normalizeMatchToken(searchWords[wi].text);
+        const wNorm = normalizeMatchToken(normalizeMixedScriptNumericText(searchWords[wi].text));
         if (!wNorm) continue;
         if (compactValue.includes(wNorm)) {
           matchedWordConfidences.push(searchWords[wi].confidence);
@@ -2047,6 +2060,15 @@ export interface PreprocessedOcrImage {
   buffer: Buffer;
   /** Clean fallback grayscale PNG (simple normalize without sharpening, CLAHE, or denoising). */
   fallbackBuffer: Buffer;
+  /**
+   * Original color image (exact upload bytes when already upright & within size/pixel bounds;
+   * otherwise EXIF-auto-oriented and safely bounded without contrast/sharpening edits).
+   */
+  originalBuffer: Buffer;
+  /** Plain EXIF-auto-oriented grayscale PNG with no normalization, CLAHE, blur, or sharpening. */
+  grayscaleBuffer: Buffer;
+  /** Source image density (DPI) when valid (>= 70 && <= 1200); otherwise null (never invented). */
+  density: number | null;
   /** Post-EXIF-rotation dimensions before resizing. */
   sourceWidth: number;
   sourceHeight: number;
@@ -2145,6 +2167,14 @@ export async function preprocessImageForOcrVariants(
     throw new Error('Invalid image dimensions.');
   }
 
+  const rawDensity =
+    typeof baseMeta.density === 'number' &&
+    Number.isFinite(baseMeta.density) &&
+    baseMeta.density >= 70 &&
+    baseMeta.density <= 1200
+      ? Math.round(baseMeta.density)
+      : null;
+
   const dims = computeOcrTargetDimensions(rawWidth, rawHeight, baseMeta.orientation ?? 1);
 
   let basePipeline = sharp(buffer, {
@@ -2162,6 +2192,34 @@ export async function preprocessImageForOcrVariants(
     });
   }
 
+  // Keep original color image untouched when upright & already within bounds; otherwise
+  // apply EXIF rotation / bounded resize only (no contrast, normalization, or sharpening).
+  const needsOriginalTransform =
+    dims.exifRotated ||
+    dims.targetWidth < dims.sourceWidth ||
+    dims.targetHeight < dims.sourceHeight;
+  const originalBufferPromise = needsOriginalTransform
+    ? (() => {
+        let origPipe = sharp(buffer, {
+          failOn: 'error',
+          limitInputPixels: IDENTITY_MAX_IMAGE_PIXELS,
+          animated: false
+        }).rotate();
+        if (dims.targetWidth < dims.sourceWidth || dims.targetHeight < dims.sourceHeight) {
+          origPipe = origPipe.resize({
+            width: dims.targetWidth,
+            height: dims.targetHeight,
+            fit: 'inside',
+            withoutEnlargement: true
+          });
+        }
+        if (rawDensity !== null) {
+          origPipe = origPipe.withMetadata({ density: rawDensity });
+        }
+        return origPipe.png().toBuffer();
+      })()
+    : Promise.resolve(buffer);
+
   // Single decode + rotate + resize + grayscale into an 8-bit raw luminance buffer.
   const baseRaw = await basePipeline.grayscale().raw().toBuffer({ resolveWithObject: true });
   const finalWidth = baseRaw.info.width;
@@ -2172,6 +2230,9 @@ export async function preprocessImageForOcrVariants(
     sharp(baseRaw.data, {
       raw: { width: finalWidth, height: finalHeight, channels }
     });
+
+  const withOptionalDensity = (pipeline: ReturnType<typeof sharp>) =>
+    rawDensity !== null ? pipeline.withMetadata({ density: rawDensity }) : pipeline;
 
   const stats = await fromRaw().stats();
   const lumChannel = stats.channels[0];
@@ -2229,14 +2290,19 @@ export async function preprocessImageForOcrVariants(
       .sharpen({ sigma: 0.7, m1: 0.5, m2: 1.0 });
   }
 
-  const [enhancedBuffer, fallbackBuffer] = await Promise.all([
-    enhanced.png().toBuffer(),
-    fromRaw().normalise().png().toBuffer()
+  const [originalBuffer, grayscaleBuffer, enhancedBuffer, fallbackBuffer] = await Promise.all([
+    originalBufferPromise,
+    withOptionalDensity(fromRaw().toColourspace('b-w')).png().toBuffer(),
+    withOptionalDensity(enhanced).png().toBuffer(),
+    withOptionalDensity(fromRaw().normalise()).png().toBuffer()
   ]);
 
   return {
     buffer: enhancedBuffer,
     fallbackBuffer,
+    originalBuffer,
+    grayscaleBuffer,
+    density: rawDensity,
     sourceWidth: dims.sourceWidth,
     sourceHeight: dims.sourceHeight,
     width: finalWidth,
@@ -2255,35 +2321,288 @@ function hasAllCoreFields(fields: LocalOcrExtractedFields): boolean {
   );
 }
 
-function scoreParsedOcrCandidate(parsed: ParsedIdentityOcrOutput, confidencePercent: number): number {
-  let score = 0;
-  if (parsed.mrzStatus === 'VALID') score += 1000;
-  if (!parsed.isUnreadable && parsed.extractedFieldCount > 0) score += 50;
-  if (parsed.fields.legalFullName) score += 25;
-  if (parsed.fields.dateOfBirth) score += 25;
-  if (parsed.fields.documentNumber) score += 25;
-  if (parsed.fields.expiryDate || parsed.fields.permanentDocument === true) score += 10;
-  if (parsed.fields.documentCountry) score += 10;
-  if (parsed.conflictingFields && parsed.conflictingFields.length > 0) {
-    score -= parsed.conflictingFields.length * 15;
+/**
+ * Computes raw-text readability metrics directly from unmodified OCR text and
+ * optional line/word confidence observations without discarding low-confidence
+ * tokens or inventing confidence values.
+ */
+function measureRawOcrTextStats(
+  rawText: string,
+  ocrLines: readonly OcrLineConfidence[] | undefined,
+  pageConfidence: number | null
+): {
+  textLength: number;
+  nonWhitespaceChars: number;
+  alphaNumChars: number;
+  lineCount: number;
+  wordCount: number;
+  readableWordCount: number;
+  confidenceWeightedReadableChars: number;
+  lowConfidenceWordRatio: number;
+  noiseCharRatio: number;
+} {
+  const safeText = typeof rawText === 'string' ? rawText : '';
+  const nonWhitespaceChars = safeText.replace(/\s+/g, '').length;
+  const alphaNumChars = (safeText.match(/[\p{L}\p{N}]/gu) ?? []).length;
+  const noiseCharRatio =
+    nonWhitespaceChars > 0
+      ? Math.max(0, Math.min(1, (nonWhitespaceChars - alphaNumChars) / nonWhitespaceChars))
+      : 1;
+
+  const lines = Array.isArray(ocrLines) ? ocrLines : [];
+  let wordCount = 0;
+  let readableWordCount = 0;
+  let lowConfWords = 0;
+  let confidenceWeightedReadableChars = 0;
+
+  if (lines.length > 0) {
+    for (const line of lines) {
+      for (const word of line.words) {
+        wordCount++;
+        const wordAlphaNum = (word.text.match(/[\p{L}\p{N}]/gu) ?? []).length;
+        const confVal =
+          typeof word.confidence === 'number' && Number.isFinite(word.confidence)
+            ? Math.max(0, Math.min(100, word.confidence))
+            : null;
+        if (wordAlphaNum > 0) {
+          readableWordCount++;
+          const weight = confVal !== null ? confVal / 100 : pageConfidence !== null ? pageConfidence / 100 : 0.25;
+          confidenceWeightedReadableChars += wordAlphaNum * weight;
+          if (confVal !== null && confVal < 60) {
+            lowConfWords++;
+          }
+        } else {
+          lowConfWords++;
+        }
+      }
+    }
+  } else {
+    const tokens = safeText.split(/\s+/).filter((t) => t.length > 0);
+    wordCount = tokens.length;
+    const fallbackWeight = pageConfidence !== null ? pageConfidence / 100 : 0.25;
+    for (const tok of tokens) {
+      const tokAlphaNum = (tok.match(/[\p{L}\p{N}]/gu) ?? []).length;
+      if (tokAlphaNum > 0) {
+        readableWordCount++;
+        confidenceWeightedReadableChars += tokAlphaNum * fallbackWeight;
+      }
+    }
   }
-  const safeConf = Number.isFinite(confidencePercent)
-    ? Math.max(0, Math.min(100, confidencePercent))
-    : 0;
-  score += (safeConf / 100) * 20;
-  return score;
+
+  const lineCount =
+    lines.length > 0
+      ? lines.length
+      : safeText
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l.length > 0).length;
+
+  const lowConfidenceWordRatio =
+    wordCount > 0 ? Math.max(0, Math.min(1, lowConfWords / wordCount)) : 1;
+
+  return {
+    textLength: safeText.length,
+    nonWhitespaceChars,
+    alphaNumChars,
+    lineCount,
+    wordCount,
+    readableWordCount,
+    confidenceWeightedReadableChars,
+    lowConfidenceWordRatio,
+    noiseCharRatio
+  };
 }
 
-function shouldAdoptFallbackCandidate(
-  current: { parsed: ParsedIdentityOcrOutput; score: number },
-  candidate: { parsed: ParsedIdentityOcrOutput; score: number }
+/**
+ * Pure raw-OCR candidate scorer that compares `original`, `grayscale`, `enhanced`,
+ * and `fallback` candidates equally without assuming the enhanced image is best.
+ * Rewards genuine readable text yield and real engine confidence while penalizing
+ * background-noise explosions (e.g. sharpened guilloche waves producing phantom lines).
+ */
+export function scoreRawOcrCandidate(params: {
+  parsed: ParsedIdentityOcrOutput;
+  rawText: string;
+  confidencePercent: number | null;
+  ocrLines?: readonly OcrLineConfidence[];
+}): number {
+  const safePageConf =
+    typeof params.confidencePercent === 'number' && Number.isFinite(params.confidencePercent)
+      ? Math.max(0, Math.min(100, params.confidencePercent))
+      : null;
+
+  const stats = measureRawOcrTextStats(params.rawText, params.ocrLines, safePageConf);
+
+  let score = 0;
+
+  // Preserve ICAO-validated MRZ priority for passports.
+  if (params.parsed.mrzStatus === 'VALID') score += 1000;
+
+  // Raw text readability & confidence yield (bounded so very noisy long text cannot
+  // drown out clean, high-confidence text).
+  score += Math.min(60, stats.confidenceWeightedReadableChars * 0.45);
+  score += Math.min(16, stats.readableWordCount * 0.4);
+
+  if (safePageConf !== null) {
+    score += (safePageConf / 100) * 35;
+  }
+
+  // Penalize high symbol/punctuation noise or mostly low-confidence phantom words
+  // (typical when sharpening/CLAHE amplifies security background patterns).
+  if (stats.nonWhitespaceChars > 0) {
+    score -= stats.noiseCharRatio * 28;
+    score -= stats.lowConfidenceWordRatio * 20;
+  }
+
+  // Structured extraction confirmation bonus (kept balanced so a cleaner, much higher-
+  // confidence raw read still beats a severely degraded read with stray matches).
+  if (!params.parsed.isUnreadable && params.parsed.extractedFieldCount > 0) score += 25;
+  if (params.parsed.fields.legalFullName) score += 18;
+  if (params.parsed.fields.dateOfBirth) score += 18;
+  if (params.parsed.fields.documentNumber) score += 22;
+  if (params.parsed.fields.expiryDate || params.parsed.fields.permanentDocument === true) score += 8;
+  if (params.parsed.fields.documentCountry) score += 6;
+  if (params.parsed.conflictingFields && params.parsed.conflictingFields.length > 0) {
+    score -= params.parsed.conflictingFields.length * 15;
+  }
+
+  return Number(score.toFixed(3));
+}
+
+/**
+ * Pure helper deciding whether a newly evaluated image candidate should replace the
+ * current best raw OCR candidate. Unlike field-only gating, a candidate with zero
+ * structured field matches can still win if it genuinely recovered cleaner/richer raw text.
+ */
+export function shouldAdoptRawOcrCandidate(
+  current: {
+    parsed: ParsedIdentityOcrOutput;
+    score: number;
+    nonWhitespaceChars: number;
+    rawConfidence?: number | null;
+  },
+  candidate: {
+    parsed: ParsedIdentityOcrOutput;
+    score: number;
+    nonWhitespaceChars: number;
+    rawConfidence?: number | null;
+  }
 ): boolean {
-  const hasStructuredResult =
-    candidate.parsed.mrzStatus === 'VALID' || candidate.parsed.extractedFieldCount > 0;
-  if (!hasStructuredResult) {
+  if (candidate.parsed.mrzStatus === 'VALID' && current.parsed.mrzStatus !== 'VALID') {
+    return true;
+  }
+  if (current.parsed.mrzStatus === 'VALID' && candidate.parsed.mrzStatus !== 'VALID') {
     return false;
   }
+  if (candidate.nonWhitespaceChars === 0 && current.nonWhitespaceChars > 0) {
+    return false;
+  }
+  if (current.nonWhitespaceChars === 0 && candidate.nonWhitespaceChars > 0) {
+    // Only let a non-empty candidate replace a zero-text pass if it extracted
+    // structured fields or produced genuinely readable signal above noise floor.
+    if (candidate.parsed.extractedFieldCount > 0) {
+      return true;
+    }
+    if (candidate.parsed.isUnreadable) {
+      return false;
+    }
+    const conf = candidate.rawConfidence;
+    return (
+      candidate.score > current.score ||
+      (candidate.score > 15 && (conf === undefined || conf === null || conf >= 45))
+    );
+  }
   return candidate.score > current.score;
+}
+
+/**
+ * Builds an unmodified in-memory RawOcrPassCapture preserving all recognized text
+ * (including low-confidence words, labels, numbers, dates, English, and Urdu)
+ * and actual engine confidences (or null when unavailable — never invented).
+ */
+export function buildRawOcrPassCapture(params: {
+  side: OcrImageSide;
+  language: string;
+  variant: OcrImageCandidateVariant;
+  psm: string;
+  rotationAngle: OcrDiagnosticRotationAngle;
+  rawText: string;
+  confidencePercent: number | null;
+  ocrLines?: readonly OcrLineConfidence[];
+  durationMs: number;
+  candidatesEvaluated?: RawOcrCandidateSummary[];
+}): RawOcrPassCapture {
+  const safeText = typeof params.rawText === 'string' ? params.rawText : '';
+  const safeConf = sanitizeConfidencePercent(params.confidencePercent);
+  const rawLines: RawOcrLineCapture[] = [];
+  let wordCount = 0;
+
+  if (Array.isArray(params.ocrLines) && params.ocrLines.length > 0) {
+    for (const line of params.ocrLines) {
+      const words = line.words.map((w: OcrWordConfidence) => ({
+        text: w.text,
+        confidence: sanitizeConfidencePercent(w.confidence),
+        lineIndex: typeof w.lineIndex === 'number' ? w.lineIndex : rawLines.length
+      }));
+      wordCount += words.length;
+      rawLines.push({
+        text: line.text,
+        confidence: sanitizeConfidencePercent(line.confidence),
+        words
+      });
+    }
+  } else {
+    const splitLines = safeText
+      .split(/\r?\n/)
+      .filter((l) => l.trim().length > 0);
+    for (let i = 0; i < splitLines.length; i++) {
+      const lineText = splitLines[i];
+      const tokens = lineText.trim().split(/\s+/).filter((t) => t.length > 0);
+      const words = tokens.map((tok) => ({
+        text: tok,
+        confidence: null,
+        lineIndex: i
+      }));
+      wordCount += words.length;
+      rawLines.push({
+        text: lineText,
+        confidence: null,
+        words
+      });
+    }
+  }
+
+  return {
+    side: params.side,
+    language: sanitizeOcrLanguageCode(params.language) ?? 'eng',
+    variant: params.variant,
+    psm: params.psm,
+    rotationAngle: params.rotationAngle,
+    rawText: safeText,
+    confidence: safeConf,
+    lines: rawLines,
+    wordCount,
+    lineCount: rawLines.length,
+    durationMs: Math.max(0, Math.round(params.durationMs)),
+    candidatesEvaluated: params.candidatesEvaluated ?? []
+  };
+}
+
+/**
+ * Attaches an in-memory-only raw OCR capture as a non-enumerable property so
+ * accidental `JSON.stringify()` or console inspection cannot leak raw document text
+ * into logs, diagnostics, or API responses.
+ */
+function attachNonEnumerableRawCapture(
+  sideResult: OcrSideExtractionResult,
+  rawCapture: RawOcrSideCapture
+): OcrSideExtractionResult {
+  Object.defineProperty(sideResult, 'rawCapture', {
+    value: rawCapture,
+    enumerable: false,
+    writable: false,
+    configurable: false
+  });
+  return sideResult;
 }
 
 function isSufficientOcrResult(parsed: ParsedIdentityOcrOutput, side: OcrImageSide): boolean {
@@ -2908,12 +3227,22 @@ export function createLocalTesseractOcrExtractor(
 
         const recognizeOnce = async (
           img: Buffer,
+          variant: OcrImageCandidateVariant,
           psm: PSM,
           rotationAngle: OcrDiagnosticRotationAngle
         ): Promise<{
-          parsed: ParsedIdentityOcrOutput;
+          variant: OcrImageCandidateVariant;
+          rawText: string;
+          rawConfidence: number | null;
           confidence: number;
+          ocrLines: OcrLineConfidence[] | undefined;
+          parsed: ParsedIdentityOcrOutput;
           score: number;
+          nonWhitespaceChars: number;
+          lineCount: number;
+          wordCount: number;
+          readableWordCount: number;
+          durationMs: number;
           recognizedUrduMarkers: boolean;
           psmLabel: string;
           rotationAngle: OcrDiagnosticRotationAngle;
@@ -2921,6 +3250,7 @@ export function createLocalTesseractOcrExtractor(
           if (cancelled || !worker) {
             throw new Error('OCR_TIMEOUT');
           }
+          const attemptStart = Date.now();
           await worker.setParameters({
             tessedit_pageseg_mode: psm,
             preserve_interword_spaces: '1'
@@ -2929,9 +3259,10 @@ export function createLocalTesseractOcrExtractor(
             throw new Error('OCR_TIMEOUT');
           }
           const result = await worker.recognize(img, {}, { text: true, blocks: true });
+          const attemptDurationMs = Math.max(0, Math.round(Date.now() - attemptStart));
           const text = typeof result?.data?.text === 'string' ? result.data.text : '';
-          const confidence =
-            typeof result?.data?.confidence === 'number' ? result.data.confidence : 0;
+          const rawConfidence = sanitizeConfidencePercent(result?.data?.confidence);
+          const confidence = rawConfidence ?? 0;
           const ocrLines = Array.isArray(result?.data?.blocks)
             ? extractOcrLinesFromTesseractBlocks(result.data.blocks)
             : undefined;
@@ -2945,30 +3276,84 @@ export function createLocalTesseractOcrExtractor(
             language: passLanguage,
             ocrLines
           });
-          return {
+          const rawStats = measureRawOcrTextStats(text, ocrLines, rawConfidence);
+          const score = scoreRawOcrCandidate({
             parsed,
+            rawText: text,
+            confidencePercent: rawConfidence,
+            ocrLines
+          });
+          return {
+            variant,
+            rawText: text,
+            rawConfidence,
             confidence,
-            score: scoreParsedOcrCandidate(parsed, confidence),
+            ocrLines,
+            parsed,
+            score,
+            nonWhitespaceChars: rawStats.nonWhitespaceChars,
+            lineCount: rawStats.lineCount,
+            wordCount: rawStats.wordCount,
+            readableWordCount: rawStats.readableWordCount,
+            durationMs: attemptDurationMs,
             recognizedUrduMarkers: textHasUrduPakistanCnicMarkers(text),
             psmLabel: psmToLabel(psm),
             rotationAngle
           };
         };
 
-        const finalizeBest = (candidate: Awaited<ReturnType<typeof recognizeOnce>>) => ({
-          ...candidate.parsed,
-          recognizedUrduMarkers: candidate.recognizedUrduMarkers,
-          passDiagnostic: {
+        type CandidateAttempt = Awaited<ReturnType<typeof recognizeOnce>>;
+        const attempts: CandidateAttempt[] = [];
+        const recordAttempt = (attempt: CandidateAttempt) => {
+          attempts.push(attempt);
+          return attempt;
+        };
+
+        const finalizeBest = (candidate: CandidateAttempt) => {
+          const totalDurationMs = Math.max(0, Math.round(Date.now() - passStartedAt));
+          const candidatesEvaluated: RawOcrCandidateSummary[] = attempts.map((a) => ({
+            variant: a.variant,
+            psm: a.psmLabel,
+            rotationAngle: a.rotationAngle,
             language: passLanguage,
-            executed: true,
-            status: candidate.parsed.isUnreadable ? 'UNREADABLE' : 'SUCCESS',
-            durationMs: Math.max(0, Math.round(Date.now() - passStartedAt)),
-            budgetMs: effectiveTimeoutMs,
-            winningPsm: candidate.psmLabel,
-            winningRotationAngle: candidate.rotationAngle,
-            recognizedUrduMarkers: candidate.recognizedUrduMarkers
-          } satisfies OcrPassExecutionDiagnostic
-        });
+            confidence: a.rawConfidence,
+            textLength: a.rawText.length,
+            nonWhitespaceChars: a.nonWhitespaceChars,
+            lineCount: a.lineCount,
+            wordCount: a.wordCount,
+            readableWordCount: a.readableWordCount,
+            durationMs: a.durationMs,
+            score: a.score,
+            selected: a === candidate
+          }));
+          const rawCapture = buildRawOcrPassCapture({
+            side,
+            language: passLanguage,
+            variant: candidate.variant,
+            psm: candidate.psmLabel,
+            rotationAngle: candidate.rotationAngle,
+            rawText: candidate.rawText,
+            confidencePercent: candidate.rawConfidence,
+            ocrLines: candidate.ocrLines,
+            durationMs: totalDurationMs,
+            candidatesEvaluated
+          });
+          return {
+            ...candidate.parsed,
+            recognizedUrduMarkers: candidate.recognizedUrduMarkers,
+            rawCapture,
+            passDiagnostic: {
+              language: passLanguage,
+              executed: true,
+              status: candidate.parsed.isUnreadable ? 'UNREADABLE' : 'SUCCESS',
+              durationMs: totalDurationMs,
+              budgetMs: effectiveTimeoutMs,
+              winningPsm: candidate.psmLabel,
+              winningRotationAngle: candidate.rotationAngle,
+              recognizedUrduMarkers: candidate.recognizedUrduMarkers
+            } satisfies OcrPassExecutionDiagnostic
+          };
+        };
 
         const hasLockedOrientation =
           lockedRotationAngle === 0 ||
@@ -2978,36 +3363,83 @@ export function createLocalTesseractOcrExtractor(
         const baseAngle: OcrDiagnosticRotationAngle = hasLockedOrientation
           ? lockedRotationAngle
           : 0;
-        const baseBuffer =
-          baseAngle === 0
-            ? preprocessed.buffer
-            : await sharp(preprocessed.buffer).rotate(baseAngle).png().toBuffer();
-        const baseFallbackBuffer =
-          baseAngle === 0
-            ? preprocessed.fallbackBuffer
-            : await sharp(preprocessed.fallbackBuffer).rotate(baseAngle).png().toBuffer();
 
-        // Pass 0: Enhanced image at base orientation with PSM.AUTO. Stop immediately if sufficient.
-        let best = await recognizeOnce(baseBuffer, PSM.AUTO, baseAngle);
-        if (isSufficientOcrResult(best.parsed, side)) {
-          return finalizeBest(best);
+        const rotateIfNeeded = async (buf: Buffer): Promise<Buffer> =>
+          baseAngle === 0 ? buf : sharp(buf).rotate(baseAngle).png().toBuffer();
+
+        const [
+          baseOriginalBuffer,
+          baseGrayscaleBuffer,
+          baseEnhancedBuffer,
+          baseFallbackBuffer
+        ] = await Promise.all([
+          rotateIfNeeded(preprocessed.originalBuffer),
+          rotateIfNeeded(preprocessed.grayscaleBuffer),
+          rotateIfNeeded(preprocessed.buffer),
+          rotateIfNeeded(preprocessed.fallbackBuffer)
+        ]);
+
+        const baseBufferByVariant: Readonly<Record<OcrImageCandidateVariant, Buffer>> = {
+          original: baseOriginalBuffer,
+          grayscale: baseGrayscaleBuffer,
+          enhanced: baseEnhancedBuffer,
+          fallback: baseFallbackBuffer
+        };
+
+        // Pass 0: Evaluate original image first without modifying contrast or sharpening.
+        let best = recordAttempt(
+          await recognizeOnce(baseOriginalBuffer, 'original', PSM.AUTO, baseAngle)
+        );
+
+        // Pass 1: Evaluate plain grayscale image (no normalization, CLAHE, or sharpening).
+        if (!cancelled && deadlineMs - Date.now() >= LOCAL_OCR_MIN_CANDIDATE_BUDGET_MS) {
+          const grayTry = recordAttempt(
+            await recognizeOnce(baseGrayscaleBuffer, 'grayscale', PSM.AUTO, baseAngle)
+          );
+          if (shouldAdoptRawOcrCandidate(best, grayTry)) best = grayTry;
         }
 
-        // Bounded alternate PSM & clean fallback passes (single reused worker).
-        if (enableAlternatePsmFallback) {
+        // Pass 2: Evaluate enhanced image (adaptive contrast/normalize/gentle sharpen).
+        // Never assumed best — scored identically against original & grayscale.
+        if (!cancelled && deadlineMs - Date.now() >= LOCAL_OCR_MIN_CANDIDATE_BUDGET_MS) {
+          const enhancedTry = recordAttempt(
+            await recognizeOnce(baseEnhancedBuffer, 'enhanced', PSM.AUTO, baseAngle)
+          );
+          if (shouldAdoptRawOcrCandidate(best, enhancedTry)) best = enhancedTry;
+        }
+
+        // Pass 3: Bounded fallback image & alternate PSM when text is incomplete or low confidence.
+        const needsAdditionalPass =
+          !isSufficientOcrResult(best.parsed, side) ||
+          best.rawConfidence === null ||
+          best.rawConfidence < LOCAL_OCR_HIGH_CONFIDENCE_CANDIDATE_THRESHOLD;
+
+        if (enableAlternatePsmFallback && needsAdditionalPass) {
           if (!cancelled && deadlineMs - Date.now() >= LOCAL_OCR_MIN_FALLBACK_BUDGET_MS) {
-            const sparseTry = await recognizeOnce(baseBuffer, PSM.SPARSE_TEXT, baseAngle);
-            if (shouldAdoptFallbackCandidate(best, sparseTry)) best = sparseTry;
-            if (isSufficientOcrResult(best.parsed, side)) {
-              return finalizeBest(best);
-            }
+            const sparseTargetVariant = best.variant;
+            const sparseTry = recordAttempt(
+              await recognizeOnce(
+                baseBufferByVariant[sparseTargetVariant],
+                sparseTargetVariant,
+                PSM.SPARSE_TEXT,
+                baseAngle
+              )
+            );
+            if (shouldAdoptRawOcrCandidate(best, sparseTry)) best = sparseTry;
           }
-          if (!cancelled && deadlineMs - Date.now() >= LOCAL_OCR_MIN_FALLBACK_BUDGET_MS) {
-            const cleanTry = await recognizeOnce(baseFallbackBuffer, PSM.SINGLE_BLOCK, baseAngle);
-            if (shouldAdoptFallbackCandidate(best, cleanTry)) best = cleanTry;
-            if (isSufficientOcrResult(best.parsed, side)) {
-              return finalizeBest(best);
-            }
+          const stillNeedsFallback =
+            !isSufficientOcrResult(best.parsed, side) ||
+            best.rawConfidence === null ||
+            best.rawConfidence < LOCAL_OCR_HIGH_CONFIDENCE_CANDIDATE_THRESHOLD;
+          if (
+            stillNeedsFallback &&
+            !cancelled &&
+            deadlineMs - Date.now() >= LOCAL_OCR_MIN_FALLBACK_BUDGET_MS
+          ) {
+            const fallbackTry = recordAttempt(
+              await recognizeOnce(baseFallbackBuffer, 'fallback', PSM.SINGLE_BLOCK, baseAngle)
+            );
+            if (shouldAdoptRawOcrCandidate(best, fallbackTry)) best = fallbackTry;
           }
         }
 
@@ -3019,14 +3451,22 @@ export function createLocalTesseractOcrExtractor(
           best.parsed.extractedFieldCount === 0 &&
           best.confidence < LOCAL_OCR_ORIENTATION_RETRY_CONFIDENCE_CEILING
         ) {
+          const rotationSourceVariant: OcrImageCandidateVariant =
+            preprocessed.appliedAdaptiveContrast ? 'enhanced' : 'grayscale';
+          const rotationSourceBuffer =
+            rotationSourceVariant === 'enhanced'
+              ? preprocessed.buffer
+              : preprocessed.grayscaleBuffer;
           const angles: readonly (180 | 90 | 270)[] = [180, 90, 270];
           for (const angle of angles) {
             if (cancelled || deadlineMs - Date.now() < LOCAL_OCR_MIN_FALLBACK_BUDGET_MS) {
               break;
             }
-            const rotatedBuf = await sharp(preprocessed.buffer).rotate(angle).png().toBuffer();
-            const rotTry = await recognizeOnce(rotatedBuf, PSM.AUTO, angle);
-            if (shouldAdoptFallbackCandidate(best, rotTry)) best = rotTry;
+            const rotatedBuf = await sharp(rotationSourceBuffer).rotate(angle).png().toBuffer();
+            const rotTry = recordAttempt(
+              await recognizeOnce(rotatedBuf, rotationSourceVariant, PSM.AUTO, angle)
+            );
+            if (shouldAdoptRawOcrCandidate(best, rotTry)) best = rotTry;
             if (isSufficientOcrResult(best.parsed, side)) {
               return finalizeBest(best);
             }
@@ -3222,13 +3662,24 @@ export function createLocalTesseractOcrExtractor(
         imgBuffer: Buffer,
         side: OcrImageSide
       ): Promise<
-        | { ok: true; parsed: ParsedIdentityOcrOutput; diagnostics: OcrSideDiagnostics }
-        | { ok: false; code: 'OCR_TIMEOUT' | 'OCR_ERROR'; diagnostics: OcrSideDiagnostics }
+        | {
+            ok: true;
+            parsed: ParsedIdentityOcrOutput;
+            diagnostics: OcrSideDiagnostics;
+            rawCapture: RawOcrSideCapture | null;
+          }
+        | {
+            ok: false;
+            code: 'OCR_TIMEOUT' | 'OCR_ERROR';
+            diagnostics: OcrSideDiagnostics;
+            rawCapture: RawOcrSideCapture | null;
+          }
       > => {
         const preprocessed = await preprocessImageForOcrVariants(imgBuffer);
         const sideStartedAt = Date.now();
 
         let primaryParsed: ParsedIdentityOcrOutput | null = null;
+        let primaryRawCapture: RawOcrPassCapture | null = null;
         let primaryPassDiag: OcrPassExecutionDiagnostic;
         let primaryError: 'NONE' | 'TIMEOUT' | 'ERROR' = 'NONE';
         const primaryStartedAt = Date.now();
@@ -3243,6 +3694,7 @@ export function createLocalTesseractOcrExtractor(
             timeoutBudgetMs: englishBudgetMs
           });
           primaryParsed = primaryOutcome;
+          primaryRawCapture = primaryOutcome.rawCapture ?? null;
           primaryPassDiag = {
             ...primaryOutcome.passDiagnostic,
             executed: true,
@@ -3304,6 +3756,13 @@ export function createLocalTesseractOcrExtractor(
             totalDurationMs: Math.max(0, Math.round(Date.now() - sideStartedAt))
           })!;
 
+        const buildRawSideCapture = (
+          secondaryRaw: RawOcrPassCapture | null
+        ): RawOcrSideCapture | null =>
+          primaryRawCapture || secondaryRaw
+            ? { side, primary: primaryRawCapture, secondary: secondaryRaw }
+            : null;
+
         // No secondary pack available (either non-PK profile OR missing/invalid Urdu pack).
         if (!secondaryAssets) {
           const skippedPass: OcrPassExecutionDiagnostic | null = urduPackMissing
@@ -3321,13 +3780,15 @@ export function createLocalTesseractOcrExtractor(
             return {
               ok: false,
               code: primaryError === 'TIMEOUT' ? 'OCR_TIMEOUT' : 'OCR_ERROR',
-              diagnostics: makeDiag(null, missingSecondaryStatus, primaryHasUrd, false, skippedPass, 'FAILED')
+              diagnostics: makeDiag(null, missingSecondaryStatus, primaryHasUrd, false, skippedPass, 'FAILED'),
+              rawCapture: buildRawSideCapture(null)
             };
           }
           return {
             ok: true,
             parsed: primaryParsed,
-            diagnostics: makeDiag(primaryParsed, missingSecondaryStatus, primaryHasUrd, false, skippedPass)
+            diagnostics: makeDiag(primaryParsed, missingSecondaryStatus, primaryHasUrd, false, skippedPass),
+            rawCapture: buildRawSideCapture(null)
           };
         }
 
@@ -3349,13 +3810,15 @@ export function createLocalTesseractOcrExtractor(
             return {
               ok: false,
               code: primaryError === 'TIMEOUT' ? 'OCR_TIMEOUT' : 'OCR_ERROR',
-              diagnostics: makeDiag(null, 'SKIPPED_LOW_BUDGET', primaryHasUrd, false, lowBudgetPass, 'FAILED')
+              diagnostics: makeDiag(null, 'SKIPPED_LOW_BUDGET', primaryHasUrd, false, lowBudgetPass, 'FAILED'),
+              rawCapture: buildRawSideCapture(null)
             };
           }
           return {
             ok: true,
             parsed: primaryParsed,
-            diagnostics: makeDiag(primaryParsed, 'SKIPPED_LOW_BUDGET', primaryHasUrd, false, lowBudgetPass)
+            diagnostics: makeDiag(primaryParsed, 'SKIPPED_LOW_BUDGET', primaryHasUrd, false, lowBudgetPass),
+            rawCapture: buildRawSideCapture(null)
           };
         }
 
@@ -3378,6 +3841,7 @@ export function createLocalTesseractOcrExtractor(
             timeoutBudgetMs: effectiveUrduBudgetMs,
             lockedRotationAngle
           });
+          const secondaryRawCapture = secondaryParsed.rawCapture ?? null;
           const secondaryPassDiag: OcrPassExecutionDiagnostic = {
             ...secondaryParsed.passDiagnostic,
             executed: true,
@@ -3405,7 +3869,8 @@ export function createLocalTesseractOcrExtractor(
                 primaryHasUrd || secondaryIsUrd,
                 true,
                 secondaryPassDiag
-              )
+              ),
+              rawCapture: buildRawSideCapture(secondaryRawCapture)
             };
           }
 
@@ -3420,7 +3885,8 @@ export function createLocalTesseractOcrExtractor(
               primaryHasUrd || secondaryIsUrd,
               false,
               secondaryPassDiag
-            )
+            ),
+            rawCapture: buildRawSideCapture(secondaryRawCapture)
           };
         } catch (err) {
           const isTimeout = err instanceof Error && err.message === 'OCR_TIMEOUT';
@@ -3446,7 +3912,8 @@ export function createLocalTesseractOcrExtractor(
                 primaryHasUrd || secondaryIsUrd,
                 false,
                 secPassDiag
-              )
+              ),
+              rawCapture: buildRawSideCapture(null)
             };
           }
 
@@ -3460,7 +3927,8 @@ export function createLocalTesseractOcrExtractor(
               false,
               secPassDiag,
               'FAILED'
-            )
+            ),
+            rawCapture: buildRawSideCapture(null)
           };
         }
       };
@@ -3527,6 +3995,9 @@ export function createLocalTesseractOcrExtractor(
                     result: frontParsed.normalizedResult,
                     diagnostics: frontOutcome.diagnostics
                   };
+            }
+            if (frontOutcome.rawCapture) {
+              attachNonEnumerableRawCapture(primarySideResult, frontOutcome.rawCapture);
             }
           } catch (err) {
             const code = err instanceof Error ? err.message : '';
@@ -3604,6 +4075,9 @@ export function createLocalTesseractOcrExtractor(
                         result: backParsed.normalizedResult,
                         diagnostics: backOutcome.diagnostics
                       };
+                }
+                if (backOutcome.rawCapture) {
+                  attachNonEnumerableRawCapture(backSideResult, backOutcome.rawCapture);
                 }
               } catch (err) {
                 const code = err instanceof Error ? err.message : '';
